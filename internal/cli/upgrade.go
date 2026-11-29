@@ -160,7 +160,7 @@ func (a App) maybeAutoUpdate(ctx context.Context, args []string) {
 	}
 
 	if !agentMode {
-		fmt.Fprintf(a.Stderr, "Updating rax %s -> %s...\n", current, latest)
+		fmt.Fprintf(a.Stderr, a.t("Updating rax %s -> %s...\n", "正在自动更新 rax %s -> %s...\n"), current, latest)
 	}
 
 	upgradeCtx, upgradeCancel := context.WithTimeout(ctx, 45*time.Second)
@@ -178,7 +178,7 @@ func (a App) maybeAutoUpdate(ctx context.Context, args []string) {
 		})
 		_, _ = fmt.Fprintln(a.Stdout, string(raw))
 	} else {
-		fmt.Fprintf(a.Stderr, "Updated rax to %s.\n", latest)
+		fmt.Fprintf(a.Stderr, a.t("Updated rax to %s.\n", "已自动更新 rax 至 %s。\n"), latest)
 	}
 
 	// Re-exec the upgraded binary transparently with the exact same arguments.
@@ -197,7 +197,7 @@ func (a App) runUpgrade(ctx context.Context, args []string) int {
 	fs := flag.NewFlagSet("rax upgrade", flag.ContinueOnError)
 	fs.SetOutput(a.Stderr)
 	var checkOnly bool
-	fs.BoolVar(&checkOnly, "check", false, "Only check if a newer version is available")
+	fs.BoolVar(&checkOnly, "check", false, a.t("Only check if a newer version is available", "仅检查是否有新版本，不执行安装"))
 	if err := fs.Parse(args); err != nil {
 		if err == flag.ErrHelp {
 			return ExitOK
@@ -208,7 +208,7 @@ func (a App) runUpgrade(ctx context.Context, args []string) int {
 	client := &http.Client{Timeout: 30 * time.Second}
 	rel, err := fetchLatestRelease(ctx, client)
 	if err != nil {
-		fmt.Fprintf(a.Stderr, "Error checking latest release: %v\n", err)
+		fmt.Fprintf(a.Stderr, a.t("Error checking latest release: %v\n", "检查最新版本失败：%v\n"), err)
 		return ExitError
 	}
 
@@ -216,21 +216,21 @@ func (a App) runUpgrade(ctx context.Context, args []string) int {
 	latest := strings.TrimPrefix(rel.TagName, "v")
 	writeUpdateCache(updateCachePath(), latest, time.Now().UTC())
 	if !isNewerSemver(latest, current) {
-		fmt.Fprintf(a.Stdout, "rax %s is already up to date.\n", current)
+		fmt.Fprintf(a.Stdout, a.t("rax %s is already up to date.\n", "rax %s 已是最新版本。\n"), current)
 		return ExitOK
 	}
 
-	fmt.Fprintf(a.Stdout, "New version available: %s -> %s (%s)\n", current, latest, rel.HTMLURL)
+	fmt.Fprintf(a.Stdout, a.t("New version available: %s -> %s (%s)\n", "发现新版本：%s -> %s（%s）\n"), current, latest, rel.HTMLURL)
 	if checkOnly {
 		return ExitOK
 	}
 
 	if err := a.performUpgrade(ctx, rel, false); err != nil {
-		fmt.Fprintf(a.Stderr, "Error upgrading rax: %v\n", err)
+		fmt.Fprintf(a.Stderr, a.t("Error upgrading rax: %v\n", "升级 rax 失败：%v\n"), err)
 		return ExitError
 	}
 
-	fmt.Fprintf(a.Stdout, "Upgraded rax to %s.\n", latest)
+	fmt.Fprintf(a.Stdout, a.t("Upgraded rax to %s.\n", "已将 rax 升级至 %s。\n"), latest)
 	return ExitOK
 }
 
@@ -274,7 +274,7 @@ func (a App) performUpgrade(ctx context.Context, rel *ghRelease, quiet bool) err
 	}
 
 	if !quiet {
-		fmt.Fprintf(a.Stderr, "Downloading %s...\n", assetName)
+		fmt.Fprintf(a.Stderr, a.t("Downloading %s...\n", "正在下载 %s...\n"), assetName)
 	}
 	tarBytes, err := downloadBytes(ctx, client, tarballURL)
 	if err != nil {

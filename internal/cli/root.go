@@ -7,19 +7,36 @@ import (
 	"io"
 	"runtime"
 	"strings"
+
+	"github.com/larrykoo711/rax-cli/internal/i18n"
 )
 
-// App holds build metadata and I/O streams for the rax CLI.
+// App holds build metadata, display language, and I/O streams for the rax CLI.
 type App struct {
 	Version string
 	Commit  string
 	Date    string
+	Lang    i18n.Lang
 	Stdout  io.Writer
 	Stderr  io.Writer
 }
 
+func (a App) t(en, zh string) string {
+	return i18n.Pick(a.Lang, en, zh)
+}
+
 // Run dispatches top-level commands and returns a standardized process exit code.
 func (a App) Run(ctx context.Context, args []string) int {
+	langFlag, cleaned, err := i18n.ExtractLangFlag(args)
+	if a.Lang == "" {
+		a.Lang = i18n.Resolve(langFlag).Lang
+	}
+	if err != nil {
+		fmt.Fprintf(a.Stderr, a.t("Error: %v\n", "错误：%v\n"), err)
+		return ExitInvalidArg
+	}
+	args = cleaned
+
 	if len(args) == 0 {
 		a.printRootHelp()
 		return ExitOK
@@ -42,15 +59,20 @@ func (a App) Run(ctx context.Context, args []string) int {
 		return a.runLogs(ctx, args[1:])
 	case "upgrade", "update":
 		return a.runUpgrade(ctx, args[1:])
+	case "config":
+		return a.runConfig(args[1:])
+	case "lang", "language":
+		return a.runLang(args[1:])
 	default:
-		fmt.Fprintf(a.Stderr, "Error: unknown command %q\n\n", args[0])
+		fmt.Fprintf(a.Stderr, a.t("Error: unknown command %q\n\n", "错误：未知命令 %q\n\n"), args[0])
 		a.printRootHelp()
 		return ExitInvalidArg
 	}
 }
 
 func (a App) printRootHelp() {
-	fmt.Fprintf(a.Stdout, `rax — Rax Cloud Channel Control-Tower CLI (zero Python / zero az CLI required)
+	fmt.Fprint(a.Stdout, a.t(
+		`rax — Rax Cloud Channel Control-Tower CLI (zero Python / zero az CLI required)
 
 Usage:
   rax <command> [flags]
@@ -60,12 +82,39 @@ Commands:
   azure verify     Verify Service Principal ARM & Monitor connectivity and subscription visibility
   logs             Inspect or package redacted local diagnostic logs (rax logs bundle --json)
   doctor           Preflight check of Microsoft Entra, Graph, and ARM connectivity
+  lang             Show or switch CLI display language (zh / en / auto)
+  config           Manage local CLI preferences (rax config lang [zh|en|auto])
   agent-info       Print machine-readable CLI contract & security rules for AI agent harnesses
   version          Print CLI version and build metadata
   upgrade          Check GitHub Releases and upgrade rax to the latest version
 
+Global Flags:
+  --lang <zh|en|auto>   Override display language for this run (default: auto-detect system locale)
+
 Run 'rax <command> --help' for details on any command.
-`)
+`,
+		`rax — Rax 多云渠道控制台命令行工具（零 Python / 零 az CLI 依赖）
+
+用法：
+  rax <命令> [参数]
+
+命令列表：
+  azure onboard    通过 Microsoft Entra 设备码交互式接入 Azure 账号（支持 --agent NDJSON 输出）
+  azure verify     校验加密凭据包或验证 Service Principal 的 ARM 与 Monitor 连通性
+  logs             查看或打包脱敏后的本地诊断日志（rax logs bundle --json）
+  doctor           检测 Microsoft Entra、Graph 与 Azure ARM 网络连通性
+  lang             查看或切换 CLI 显示语言（zh / en / auto）
+  config           管理本地 CLI 偏好设置（rax config lang [zh|en|auto]）
+  agent-info       输出供 AI Agent 调用的机器可读协议与安全规范
+  version          打印 CLI 版本与构建信息
+  upgrade          检查 GitHub Releases 并自动升级 rax 至最新版本
+
+全局参数：
+  --lang <zh|en|auto>   临时覆盖本次运行的显示语言（默认自动识别当前设备系统语言）
+
+运行 'rax <命令> --help' 查看具体命令的参数说明。
+`,
+	))
 }
 
 func (a App) runVersion(args []string) int {
@@ -84,6 +133,7 @@ func (a App) runVersion(args []string) int {
 			"date":    a.Date,
 			"os":      runtime.GOOS,
 			"arch":    runtime.GOARCH,
+			"lang":    string(a.Lang),
 		})
 		return ExitOK
 	}

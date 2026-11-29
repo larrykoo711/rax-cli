@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/larrykoo711/rax-cli/internal/azure"
+	"github.com/larrykoo711/rax-cli/internal/i18n"
 )
 
 // Exit codes standardized for AI agent harnesses.
@@ -38,32 +39,54 @@ type agentError struct {
 	LogFile       string `json:"logFile,omitempty"`
 }
 
-func classifyAzureError(err error) (exitCode int, code string, hint string) {
+func classifyAzureError(err error, lang i18n.Lang) (exitCode int, code string, hint string) {
 	if err == nil {
 		return ExitOK, "", ""
 	}
+	t := func(en, zh string) string { return i18n.Pick(lang, en, zh) }
 	var failErr *azure.OnboardFailureError
 	if errors.As(err, &failErr) {
 		switch failErr.TimeoutKind {
 		case "device_code":
-			return ExitAuthFailed, "DEVICE_CODE_EXPIRED", "Browser sign-in timed out before completing Device Code auth. Re-run the command to get a fresh code."
+			return ExitAuthFailed, "DEVICE_CODE_EXPIRED", t(
+				"Browser sign-in timed out before completing Device Code auth. Re-run the command to get a fresh code.",
+				"浏览器登录在设备码有效期内未完成。请重新运行命令获取新的设备码。",
+			)
 		case "request":
-			return ExitError, "ARM_REQUEST_TIMEOUT", "An Azure ARM request timed out after bounded retries. Re-running the exact same command safely resumes idempotently without duplicating roles. Run `rax logs bundle --json` to package diagnostics."
+			return ExitError, "ARM_REQUEST_TIMEOUT", t(
+				"An Azure ARM request timed out after bounded retries. Re-running the exact same command safely resumes idempotently without duplicating roles. Run `rax logs bundle --json` to package diagnostics.",
+				"Azure ARM 请求在重试后仍超时。直接重跑同一命令可安全幂等续跑且不会重复绑定角色；可运行 `rax logs bundle --json` 导出脱敏诊断报告。",
+			)
 		case "overall":
-			return ExitError, "OPERATION_TIMEOUT", "Overall --timeout deadline was exceeded (try --timeout 30m for 50+ subscriptions). Re-running safely resumes idempotently. Run `rax logs bundle --json` to package diagnostics."
+			return ExitError, "OPERATION_TIMEOUT", t(
+				"Overall --timeout deadline was exceeded (try --timeout 30m for 50+ subscriptions). Re-running safely resumes idempotently. Run `rax logs bundle --json` to package diagnostics.",
+				"超出整体 --timeout 截止时间（50 个以上订阅建议传入 --timeout 30m）。直接重跑可安全幂等续跑；可运行 `rax logs bundle --json` 导出脱敏诊断报告。",
+			)
 		}
 	}
 	if errors.Is(err, context.Canceled) {
-		return ExitError, "CANCELLED", "Operation was cancelled by the caller. Re-running the same command safely resumes idempotently."
+		return ExitError, "CANCELLED", t(
+			"Operation was cancelled by the caller. Re-running the same command safely resumes idempotently.",
+			"操作已被中断取消。重跑同一命令可安全幂等续跑。",
+		)
 	}
 	msg := strings.ToLower(err.Error())
 	switch {
 	case strings.Contains(msg, "device code") || strings.Contains(msg, "tenant mismatch") || strings.Contains(msg, "declined") || strings.Contains(msg, "expired") || strings.Contains(msg, "token"):
-		return ExitAuthFailed, "AUTH_FAILED", "Re-run the command and complete Microsoft Entra Device Code sign-in in a browser logged into the target Azure tenant."
+		return ExitAuthFailed, "AUTH_FAILED", t(
+			"Re-run the command and complete Microsoft Entra Device Code sign-in in a browser logged into the target Azure tenant.",
+			"请重新运行命令，并在已登录目标 Azure 租户的浏览器中完成 Microsoft Entra 设备码认证。",
+		)
 	case strings.Contains(msg, "http 403") || strings.Contains(msg, "authorizationfailed") || strings.Contains(msg, "forbidden") || strings.Contains(msg, "insufficient"):
-		return ExitPermission, "PERMISSION_DENIED", "The signed-in Azure account needs Application Administrator (or App creation) in Entra ID and Owner / User Access Administrator on the target subscriptions."
+		return ExitPermission, "PERMISSION_DENIED", t(
+			"The signed-in Azure account needs Application Administrator (or App creation) in Entra ID and Owner / User Access Administrator on the target subscriptions.",
+			"当前登录的 Azure 账号需要在 Entra ID 中具备应用创建权限（如 Application Administrator），并在目标订阅上具备 Owner 或 User Access Administrator 权限。",
+		)
 	default:
-		return ExitError, "EXECUTION_FAILED", "Re-running the exact same command safely resumes idempotently. Run `rax logs bundle --json` to collect redacted diagnostics for the Rax team."
+		return ExitError, "EXECUTION_FAILED", t(
+			"Re-running the exact same command safely resumes idempotently. Run `rax logs bundle --json` to collect redacted diagnostics for the Rax team.",
+			"直接重跑同一命令可安全幂等续跑；如需排查请运行 `rax logs bundle --json` 生成脱敏诊断报告发给 Rax 团队。",
+		)
 	}
 }
 
@@ -124,6 +147,11 @@ func (a App) runAgentInfo() int {
 				"command":         "rax upgrade",
 				"purpose":         "Check or install latest release from GitHub Releases (auto-detects Homebrew).",
 				"agentInvocation": "rax upgrade --check",
+			},
+			{
+				"command":         "rax lang",
+				"purpose":         "Show or switch CLI display language (zh / en / auto; defaults to system locale).",
+				"agentInvocation": "rax lang --json",
 			},
 		},
 	}
@@ -202,11 +230,14 @@ func (a App) runDoctor(ctx context.Context, args []string) int {
 		return ExitOK
 	}
 
-	fmt.Fprintf(a.Stdout, "rax %s (%s/%s) preflight:\n", strings.TrimPrefix(a.Version, "v"), runtime.GOOS, runtime.GOARCH)
+	fmt.Fprintf(a.Stdout, a.t(
+		"rax %s (%s/%s) preflight:\n",
+		"rax %s（%s/%s）连通性预检：\n",
+	), strings.TrimPrefix(a.Version, "v"), runtime.GOOS, runtime.GOARCH)
 	for _, r := range results {
-		status := "OK"
+		status := a.t("OK", "正常")
 		if !r.OK {
-			status = "FAIL"
+			status = a.t("FAIL", "失败")
 		}
 		fmt.Fprintf(a.Stdout, "  [%s] %-16s (%dms)", status, r.Name, r.LatencyMs)
 		if r.Error != "" {

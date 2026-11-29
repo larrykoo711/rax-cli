@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/larrykoo711/rax-cli/internal/i18n"
 )
 
 // OnboardEvent is a structured NDJSON progress event emitted when AgentMode is enabled,
@@ -88,6 +90,7 @@ type OnboardOptions struct {
 	SealPublicKeyPEM string
 	NowUTC           func() time.Time
 	Log              io.Writer
+	Lang             i18n.Lang
 	// OnEvent receives structured progress events (including device_code, progress, retry).
 	// When set, agents can react immediately to verification_uri + user_code and monitor multi-sub progress.
 	OnEvent func(OnboardEvent)
@@ -249,6 +252,9 @@ func (o *Onboarder) Run(ctx context.Context, opts OnboardOptions) (*OnboardSumma
 		fmt.Fprintf(logOut, format, args...)
 		emitMu.Unlock()
 	}
+	t := func(en, zh string) string {
+		return i18n.Pick(opts.Lang, en, zh)
+	}
 
 	roles := RequiredRoles(freezeMode)
 
@@ -310,7 +316,10 @@ func (o *Onboarder) Run(ctx context.Context, opts OnboardOptions) (*OnboardSumma
 			RetryAfterSeconds: waitSecs,
 			Message:           fmt.Sprintf("Retrying %s (%d/%d) after %ds due to %s", n.Operation, n.Attempt, n.MaxAttempts, waitSecs, n.Reason),
 		})
-		logf("      [retry %d/%d] %s (%s) — waiting %ds...\n", n.Attempt, n.MaxAttempts, n.Operation, n.Reason, waitSecs)
+		logf(t(
+			"      [retry %d/%d] %s (%s) — waiting %ds...\n",
+			"      [重试 %d/%d] %s（%s）— 等待 %d 秒...\n",
+		), n.Attempt, n.MaxAttempts, n.Operation, n.Reason, waitSecs)
 	}
 	defer func() {
 		o.ARM.OnRetry = prevOnRetry
@@ -335,7 +344,10 @@ func (o *Onboarder) Run(ctx context.Context, opts OnboardOptions) (*OnboardSumma
 
 	// Step 1: Interactive Device Code login (zero local az CLI or Python needed; tokens stay in memory only).
 	emit(OnboardEvent{Event: "step", Step: "1/5", Message: "Initiating Microsoft Entra Device Code login"})
-	logf("[1/5] Initiating Microsoft Entra Device Code login...\n")
+	logf("%s\n", t(
+		"[1/5] Initiating Microsoft Entra Device Code login...",
+		"[1/5] 正在发起 Microsoft Entra 设备码登录...",
+	))
 	dc, err := o.Auth.StartDeviceCode(ctx, opts.TenantID, ScopeARMUser)
 	if err != nil {
 		return nil, wrapFail("1/5", 0, 0, false, err)
@@ -348,7 +360,10 @@ func (o *Onboarder) Run(ctx context.Context, opts OnboardOptions) (*OnboardSumma
 		ExpiresIn:       dc.ExpiresIn,
 		Message:         fmt.Sprintf("Open %s and enter code %s to sign in", dc.VerificationURI, dc.UserCode),
 	})
-	logf("\n  Open:  %s\n  Code:  %s\n\nWaiting for browser sign-in...\n", dc.VerificationURI, dc.UserCode)
+	logf(t(
+		"\n  Open:  %s\n  Code:  %s\n\nWaiting for browser sign-in...\n",
+		"\n  打开链接：%s\n  设备代码：%s\n\n正在等待浏览器完成登录...\n",
+	), dc.VerificationURI, dc.UserCode)
 
 	armTok, err := o.Auth.PollDeviceCode(ctx, opts.TenantID, dc)
 	if err != nil {
@@ -406,7 +421,10 @@ func (o *Onboarder) Run(ctx context.Context, opts OnboardOptions) (*OnboardSumma
 	// Step 2: Discover enabled subscriptions under this tenant (or filter to explicit list).
 	currentStep = "2/5"
 	emit(OnboardEvent{Event: "step", Step: "2/5", TenantID: resolvedTenantID, Message: "Discovering enabled Azure subscriptions"})
-	logf("[2/5] Signed in to tenant %s — discovering subscriptions...\n", resolvedTenantID)
+	logf(t(
+		"[2/5] Signed in to tenant %s — discovering subscriptions...\n",
+		"[2/5] 已登录租户 %s — 正在扫描可用订阅...\n",
+	), resolvedTenantID)
 	allSubs, err := o.ARM.ListSubscriptions(ctx, armTok.AccessToken)
 	if err != nil {
 		return nil, wrapFail("2/5", 0, 0, false, err)
@@ -417,12 +435,18 @@ func (o *Onboarder) Run(ctx context.Context, opts OnboardOptions) (*OnboardSumma
 	}
 	totalSubs := len(targetSubs)
 	emit(OnboardEvent{Event: "step", Step: "2/5", TenantID: resolvedTenantID, Subscriptions: totalSubs, Total: totalSubs, Message: fmt.Sprintf("Found %d target subscription(s)", totalSubs)})
-	logf("      Found %d target subscription(s).\n", totalSubs)
+	logf(t(
+		"      Found %d target subscription(s).\n",
+		"      共发现 %d 个目标订阅。\n",
+	), totalSubs)
 
 	// Step 3: Idempotently create single-tenant App Registration & Service Principal (no secret minted yet).
 	currentStep = "3/5"
 	emit(OnboardEvent{Event: "step", Step: "3/5", TenantID: resolvedTenantID, Total: totalSubs, Message: fmt.Sprintf("Provisioning single-tenant App & SP (%s)", appName)})
-	logf("[3/5] Provisioning single-tenant App & Service Principal (%s)...\n", appName)
+	logf(t(
+		"[3/5] Provisioning single-tenant App & Service Principal (%s)...\n",
+		"[3/5] 正在配置单租户应用与 Service Principal（%s）...\n",
+	), appName)
 	app, _, err := o.Graph.EnsureApplication(ctx, graphTok.AccessToken, appName)
 	if err != nil {
 		return nil, wrapFail("3/5", 0, totalSubs, false, err)
@@ -436,7 +460,10 @@ func (o *Onboarder) Run(ctx context.Context, opts OnboardOptions) (*OnboardSumma
 	// then bind 4 read roles + 1 freeze role per subscription with bounded concurrency BEFORE minting any Client Secret.
 	currentStep = "4/5"
 	emit(OnboardEvent{Event: "step", Step: "4/5", TenantID: resolvedTenantID, Subscriptions: totalSubs, Completed: 0, Total: totalSubs, Message: fmt.Sprintf("Binding least-privilege RBAC roles across %d subscription(s)", totalSubs)})
-	logf("[4/5] Binding least-privilege RBAC roles across %d subscription(s)...\n", totalSubs)
+	logf(t(
+		"[4/5] Binding least-privilege RBAC roles across %d subscription(s)...\n",
+		"[4/5] 正在为 %d 个订阅绑定最小权限 RBAC 角色...\n",
+	), totalSubs)
 	targetSubIDs := make([]string, 0, totalSubs)
 	for _, sub := range targetSubs {
 		targetSubIDs = append(targetSubIDs, sub.SubscriptionID)
@@ -558,7 +585,11 @@ func (o *Onboarder) Run(ctx context.Context, opts OnboardOptions) (*OnboardSumma
 					SubscriptionName: job.sub.DisplayName,
 					Message:          fmt.Sprintf("Bound RBAC roles (%d/%d): %s", doneNow, totalSubs, job.sub.DisplayName),
 				})
-				logf("      [%d/%d] Bound %d roles on %s (%s)\n", doneNow, totalSubs, len(entry.Roles), job.sub.DisplayName, shortID(job.sub.SubscriptionID))
+				if opts.Lang == i18n.ZH {
+					logf("      [%d/%d] 已为 %s（%s）绑定 %d 个角色\n", doneNow, totalSubs, job.sub.DisplayName, shortID(job.sub.SubscriptionID), len(entry.Roles))
+				} else {
+					logf("      [%d/%d] Bound %d roles on %s (%s)\n", doneNow, totalSubs, len(entry.Roles), job.sub.DisplayName, shortID(job.sub.SubscriptionID))
+				}
 			}
 		}()
 	}
@@ -630,13 +661,19 @@ func (o *Onboarder) Run(ctx context.Context, opts OnboardOptions) (*OnboardSumma
 			return nil, wrapFail("5/5", totalSubs, totalSubs, true, err)
 		}
 		emit(OnboardEvent{Event: "step", Step: "5/5", Completed: totalSubs, Total: totalSubs, OutputPath: outPath, Message: "Wrote RSA-OAEP+AES-256-GCM sealed onboarding bundle"})
-		logf("[5/5] Wrote encrypted bundle (only Rax Console can decrypt) to %s\n", outPath)
+		logf(t(
+			"[5/5] Wrote encrypted bundle (only Rax Console can decrypt) to %s\n",
+			"[5/5] 已写入加密凭据包（仅 Rax 控制台可解密）：%s\n",
+		), outPath)
 	} else {
 		if err := writeSecureJSON(outPath, bundle); err != nil {
 			return nil, wrapFail("5/5", totalSubs, totalSubs, true, err)
 		}
 		emit(OnboardEvent{Event: "step", Step: "5/5", Completed: totalSubs, Total: totalSubs, OutputPath: outPath, Message: "Wrote chmod-600 plaintext onboarding bundle"})
-		logf("[5/5] Wrote chmod-600 plaintext bundle to %s\n", outPath)
+		logf(t(
+			"[5/5] Wrote chmod-600 plaintext bundle to %s\n",
+			"[5/5] 已写入 0600 权限明文凭据包：%s\n",
+		), outPath)
 	}
 
 	return &OnboardSummary{

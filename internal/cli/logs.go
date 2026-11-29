@@ -306,7 +306,8 @@ func readRunLogEntries(path string) ([]LogEntry, error) {
 
 func (a App) runLogs(ctx context.Context, args []string) int {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
-		fmt.Fprintf(a.Stdout, `Usage:
+		fmt.Fprint(a.Stdout, a.t(
+			`Usage:
   rax logs <subcommand> [flags]
 
 Subcommands:
@@ -314,7 +315,17 @@ Subcommands:
   list      List recent redacted rax-cli runs
   show      Display redacted timeline entries from the latest (or specified) run
   bundle    Package recent redacted logs + network preflight into a shareable ~/Downloads/rax-cli/ report
-`)
+`,
+			`用法：
+  rax logs <子命令> [参数]
+
+子命令：
+  path      打印本地诊断日志目录与最新一次运行日志路径
+  list      列出近期脱敏后的 rax-cli 运行记录
+  show      查看最新一次（或指定）运行的脱敏时间线日志
+  bundle    将近期脱敏日志与网络预检打包为可分享的诊断报告（保存至 ~/Downloads/rax-cli/）
+`,
+		))
 		return ExitOK
 	}
 
@@ -328,7 +339,7 @@ Subcommands:
 	case "bundle", "export":
 		return a.runLogsBundle(ctx, args[1:])
 	default:
-		fmt.Fprintf(a.Stderr, "Error: unknown logs subcommand %q\n", args[0])
+		fmt.Fprintf(a.Stderr, a.t("Error: unknown logs subcommand %q\n", "错误：未知 logs 子命令 %q\n"), args[0])
 		return ExitInvalidArg
 	}
 }
@@ -357,9 +368,9 @@ func (a App) runLogsPath(args []string) int {
 		})
 		return ExitOK
 	}
-	fmt.Fprintf(a.Stdout, "Log dir: %s\n", dir)
+	fmt.Fprintf(a.Stdout, a.t("Log dir: %s\n", "日志目录：%s\n"), dir)
 	if latest != "" {
-		fmt.Fprintf(a.Stdout, "Latest:  %s\n", latest)
+		fmt.Fprintf(a.Stdout, a.t("Latest:  %s\n", "最新日志：%s\n"), latest)
 	}
 	return ExitOK
 }
@@ -371,8 +382,8 @@ func (a App) runLogsList(args []string) int {
 		limit  int
 		asJSON bool
 	)
-	fs.IntVar(&limit, "limit", 15, "Maximum runs to list")
-	fs.BoolVar(&asJSON, "json", os.Getenv("RAX_AGENT") == "1", "Print JSON output")
+	fs.IntVar(&limit, "limit", 15, a.t("Maximum runs to list", "最多列出的运行记录条数"))
+	fs.BoolVar(&asJSON, "json", os.Getenv("RAX_AGENT") == "1", a.t("Print JSON output", "以 JSON 格式输出"))
 	if err := fs.Parse(args); err != nil {
 		if err == flag.ErrHelp {
 			return ExitOK
@@ -381,7 +392,7 @@ func (a App) runLogsList(args []string) int {
 	}
 	runs, err := listRunLogs(LogsDir())
 	if err != nil {
-		fmt.Fprintf(a.Stderr, "Error: list logs: %v\n", err)
+		fmt.Fprintf(a.Stderr, a.t("Error: list logs: %v\n", "错误：读取日志列表失败：%v\n"), err)
 		return ExitError
 	}
 	if limit > 0 && len(runs) > limit {
@@ -398,7 +409,7 @@ func (a App) runLogsList(args []string) int {
 		return ExitOK
 	}
 	if len(runs) == 0 {
-		fmt.Fprintf(a.Stdout, "No diagnostic run logs found in %s\n", LogsDir())
+		fmt.Fprintf(a.Stdout, a.t("No diagnostic run logs found in %s\n", "目录 %s 下暂无诊断运行日志\n"), LogsDir())
 		return ExitOK
 	}
 	for _, r := range runs {
@@ -415,9 +426,9 @@ func (a App) runLogsShow(args []string) int {
 		tail   int
 		asJSON bool
 	)
-	fs.StringVar(&runID, "run", "", "Specific run ID (defaults to latest)")
-	fs.IntVar(&tail, "tail", 100, "Maximum trailing entries to print")
-	fs.BoolVar(&asJSON, "json", os.Getenv("RAX_AGENT") == "1", "Print JSON output")
+	fs.StringVar(&runID, "run", "", a.t("Specific run ID (defaults to latest)", "指定运行 ID（默认最新一次）"))
+	fs.IntVar(&tail, "tail", 100, a.t("Maximum trailing entries to print", "最多显示的末尾日志条数"))
+	fs.BoolVar(&asJSON, "json", os.Getenv("RAX_AGENT") == "1", a.t("Print JSON output", "以 JSON 格式输出"))
 	if err := fs.Parse(args); err != nil {
 		if err == flag.ErrHelp {
 			return ExitOK
@@ -426,14 +437,14 @@ func (a App) runLogsShow(args []string) int {
 	}
 	runs, err := listRunLogs(LogsDir())
 	if err != nil {
-		fmt.Fprintf(a.Stderr, "Error: read logs: %v\n", err)
+		fmt.Fprintf(a.Stderr, a.t("Error: read logs: %v\n", "错误：读取日志失败：%v\n"), err)
 		return ExitError
 	}
 	if len(runs) == 0 {
 		if asJSON {
 			_ = json.NewEncoder(a.Stdout).Encode(map[string]any{"ok": true, "entries": []LogEntry{}})
 		} else {
-			fmt.Fprintf(a.Stdout, "No run logs found.\n")
+			fmt.Fprint(a.Stdout, a.t("No run logs found.\n", "暂无运行日志。\n"))
 		}
 		return ExitOK
 	}
@@ -448,13 +459,13 @@ func (a App) runLogsShow(args []string) int {
 			}
 		}
 		if !found {
-			fmt.Fprintf(a.Stderr, "Error: run %q not found\n", runID)
+			fmt.Fprintf(a.Stderr, a.t("Error: run %q not found\n", "错误：未找到运行记录 %q\n"), runID)
 			return ExitInvalidArg
 		}
 	}
 	entries, err := readRunLogEntries(target.Path)
 	if err != nil {
-		fmt.Fprintf(a.Stderr, "Error: read %s: %v\n", target.Path, err)
+		fmt.Fprintf(a.Stderr, a.t("Error: read %s: %v\n", "错误：读取 %s 失败：%v\n"), target.Path, err)
 		return ExitError
 	}
 	if tail > 0 && len(entries) > tail {
@@ -470,7 +481,7 @@ func (a App) runLogsShow(args []string) int {
 		})
 		return ExitOK
 	}
-	fmt.Fprintf(a.Stdout, "Run %s (%s, status=%s)\n", target.RunID, target.Command, target.Status)
+	fmt.Fprintf(a.Stdout, a.t("Run %s (%s, status=%s)\n", "运行记录 %s（%s，状态=%s）\n"), target.RunID, target.Command, target.Status)
 	for _, e := range entries {
 		fmt.Fprintf(a.Stdout, "  %s [%-5s] %-10s %s\n", e.Timestamp, e.Level, e.Event, e.Message)
 	}
@@ -486,10 +497,13 @@ func (a App) runLogsBundle(ctx context.Context, args []string) int {
 		noDoctor bool
 		asJSON   bool
 	)
-	fs.StringVar(&outPath, "output", "", "Optional output path (defaults to ~/Downloads/rax-cli/rax-diagnostic-<timestamp>.log)")
-	fs.IntVar(&maxRuns, "runs", 3, "Number of most recent runs to include")
-	fs.BoolVar(&noDoctor, "no-doctor", false, "Skip live Microsoft endpoint reachability probes")
-	fs.BoolVar(&asJSON, "json", os.Getenv("RAX_AGENT") == "1", "Print JSON output")
+	fs.StringVar(&outPath, "output", "", a.t(
+		"Optional output path (defaults to ~/Downloads/rax-cli/rax-diagnostic-<timestamp>.log)",
+		"可选的输出路径（默认保存至 ~/Downloads/rax-cli/rax-diagnostic-<timestamp>.log）",
+	))
+	fs.IntVar(&maxRuns, "runs", 3, a.t("Number of most recent runs to include", "打包包含的最近运行记录数"))
+	fs.BoolVar(&noDoctor, "no-doctor", false, a.t("Skip live Microsoft endpoint reachability probes", "跳过实时 Microsoft 端点网络连通性探测"))
+	fs.BoolVar(&asJSON, "json", os.Getenv("RAX_AGENT") == "1", a.t("Print JSON output", "以 JSON 格式输出"))
 	if err := fs.Parse(args); err != nil {
 		if err == flag.ErrHelp {
 			return ExitOK
@@ -601,11 +615,11 @@ func (a App) runLogsBundle(ctx context.Context, args []string) int {
 		dest = filepath.Join(azure.DefaultBundleDir(), fmt.Sprintf("rax-diagnostic-%s.log", now.Format("20060102-150405")))
 	}
 	if err := os.MkdirAll(filepath.Dir(dest), 0o700); err != nil {
-		fmt.Fprintf(a.Stderr, "Error: create diagnostic directory: %v\n", err)
+		fmt.Fprintf(a.Stderr, a.t("Error: create diagnostic directory: %v\n", "错误：创建诊断目录失败：%v\n"), err)
 		return ExitError
 	}
 	if err := os.WriteFile(dest, []byte(b.String()), 0o600); err != nil {
-		fmt.Fprintf(a.Stderr, "Error: write diagnostic bundle: %v\n", err)
+		fmt.Fprintf(a.Stderr, a.t("Error: write diagnostic bundle: %v\n", "错误：写入诊断报告失败：%v\n"), err)
 		return ExitError
 	}
 	_ = os.Chmod(dest, 0o600)
@@ -622,6 +636,9 @@ func (a App) runLogsBundle(ctx context.Context, args []string) int {
 		})
 		return ExitOK
 	}
-	fmt.Fprintf(a.Stdout, "Redacted diagnostic bundle saved to:\n  %s\n\nYou can safely share this file with the Rax team (contains zero secrets, tokens, or device codes).\n", dest)
+	fmt.Fprintf(a.Stdout, a.t(
+		"Redacted diagnostic bundle saved to:\n  %s\n\nYou can safely share this file with the Rax team (contains zero secrets, tokens, or device codes).\n",
+		"脱敏诊断报告已保存至：\n  %s\n\n可安全发送给 Rax 团队用于排查（不含任何密钥、令牌或设备码）。\n",
+	), dest)
 	return ExitOK
 }
