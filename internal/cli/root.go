@@ -53,7 +53,9 @@ func (a App) Run(ctx context.Context, args []string) int {
 	case "doctor":
 		return a.runDoctor(ctx, args[1:])
 	case "azure":
-		a.maybeAutoUpdate(ctx, args[1:])
+		if code := a.checkVersionPolicy(ctx, args[1:]); code != ExitOK {
+			return code
+		}
 		return a.runAzure(ctx, args[1:])
 	case "logs":
 		return a.runLogs(ctx, args[1:])

@@ -16,11 +16,12 @@ import (
 
 // Exit codes standardized for AI agent harnesses.
 const (
-	ExitOK         = 0
-	ExitError      = 1
-	ExitInvalidArg = 2
-	ExitAuthFailed = 3
-	ExitPermission = 4
+	ExitOK              = 0
+	ExitError           = 1
+	ExitInvalidArg      = 2
+	ExitAuthFailed      = 3
+	ExitPermission      = 4
+	ExitUpgradeRequired = 5
 )
 
 type agentError struct {
@@ -115,6 +116,7 @@ func (a App) runAgentInfo() int {
 			"invalid_argument":  ExitInvalidArg,
 			"auth_failed":       ExitAuthFailed,
 			"permission_denied": ExitPermission,
+			"upgrade_required":  ExitUpgradeRequired,
 		},
 		"commands": []map[string]any{
 			{

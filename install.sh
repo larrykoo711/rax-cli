@@ -27,6 +27,13 @@ esac
 
 VERSION="${RAX_VERSION:-}"
 if [ -z "$VERSION" ]; then
+  # Resolve latest tag via rate-limit-free 302 redirect (falls back to REST API only if needed).
+  FINAL_URL="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest" 2>/dev/null || true)"
+  case "$FINAL_URL" in
+    *"/releases/tag/"*) VERSION="${FINAL_URL##*/releases/tag/}" ;;
+  esac
+fi
+if [ -z "$VERSION" ]; then
   VERSION="$(curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
 fi
 if [ -z "$VERSION" ]; then

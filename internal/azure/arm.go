@@ -384,9 +384,29 @@ func (c *ARMClient) retryIdempotent(ctx context.Context, opName string, fn func(
 	return lastErr
 }
 
+func validateSameOriginNextLink(baseRaw, nextRaw string) (string, error) {
+	nextRaw = strings.TrimSpace(nextRaw)
+	if nextRaw == "" {
+		return "", nil
+	}
+	baseU, err := url.Parse(baseRaw)
+	if err != nil {
+		return "", fmt.Errorf("invalid ARM base URL %q: %w", baseRaw, err)
+	}
+	nextU, err := url.Parse(nextRaw)
+	if err != nil || !nextU.IsAbs() {
+		return "", fmt.Errorf("invalid ARM nextLink URL: %q", nextRaw)
+	}
+	if !strings.EqualFold(nextU.Scheme, baseU.Scheme) || !strings.EqualFold(nextU.Host, baseU.Host) {
+		return "", fmt.Errorf("refused cross-origin ARM nextLink (%s://%s != %s://%s)", nextU.Scheme, nextU.Host, baseU.Scheme, baseU.Host)
+	}
+	return nextU.String(), nil
+}
+
 // ListSubscriptions discovers all ARM subscriptions visible to the access token, following nextLink.
 func (c *ARMClient) ListSubscriptions(ctx context.Context, token string) ([]Subscription, error) {
-	nextURL := fmt.Sprintf("%s/subscriptions?api-version=%s", c.baseURL(), armSubscriptionsAPIVersion)
+	base := c.baseURL()
+	nextURL := fmt.Sprintf("%s/subscriptions?api-version=%s", base, armSubscriptionsAPIVersion)
 	var all []Subscription
 	for page := 0; nextURL != "" && page < 50; page++ {
 		var resp struct {
@@ -412,7 +432,11 @@ func (c *ARMClient) ListSubscriptions(ctx context.Context, token string) ([]Subs
 			}
 			all = append(all, sub)
 		}
-		nextURL = strings.TrimSpace(resp.NextLink)
+		validatedNext, err := validateSameOriginNextLink(base, resp.NextLink)
+		if err != nil {
+			return nil, fmt.Errorf("list subscriptions: %w", err)
+		}
+		nextURL = validatedNext
 	}
 	return all, nil
 }
