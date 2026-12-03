@@ -19,9 +19,11 @@ import (
 // allowing AI coding agents (Claude Code, Codex, OpenCode, etc.) to parse device_code
 // prompts, per-subscription progress, retries, and failures deterministically.
 type OnboardEvent struct {
-	Event             string `json:"event"` // "step" | "device_code" | "progress" | "retry" | "done" | "error"
+	Event             string `json:"event"` // "step" | "browser_auth" | "device_code" | "progress" | "retry" | "done" | "error"
 	Step              string `json:"step,omitempty"`
 	Message           string `json:"message,omitempty"`
+	AuthURL           string `json:"authUrl,omitempty"`
+	RedirectURI       string `json:"redirectUri,omitempty"`
 	VerificationURI   string `json:"verificationUri,omitempty"`
 	UserCode          string `json:"userCode,omitempty"`
 	ExpiresIn         int    `json:"expiresIn,omitempty"`
@@ -75,17 +77,20 @@ func (e *OnboardFailureError) Unwrap() error {
 	return e.Cause
 }
 
-// OnboardOptions controls the Device Code onboarding workflow.
+// OnboardOptions controls the Entra onboarding workflow (Browser OAuth+PKCE or Device Code).
 type OnboardOptions struct {
+	AuthMode         string // "browser" | "device-code" (empty defaults to "device-code" for direct library callers)
+	NoBrowser        bool   // When AuthMode == "browser", print the authorize URL without auto-launching the OS browser
+	OpenBrowser      func(url string) error
 	TenantID         string
 	Slug             string
 	Subscriptions    []string
-	FreezeRoleMode   string // "custom" (default) | "builtin"
+	FreezeRoleMode   string // "custom" (default: ARM read-only + minimal Foundry freeze toggle) | "none" (zero-write ARM read-only)
 	SecretDays       int
+	PruneOldSecrets  bool // When true, also revoke superseded active rax-managed-* secrets after minting a new one
 	Apply            bool
 	Concurrency      int // Bounded parallel subscription RBAC workers (default 4, max 8)
 	OutputPath       string
-	PlainOutput      bool // Opt-in plaintext export for local debugging; default writes RSA-OAEP+AES-256-GCM sealed bundle.
 	SealKeyID        string
 	SealPublicKeyPEM string
 	NowUTC           func() time.Time
@@ -139,6 +144,7 @@ type OnboardSummary struct {
 	SPObjectID        string                      `json:"spObjectId,omitempty"`
 	SecretMasked      string                      `json:"secretMasked,omitempty"`
 	SecretExpiresAt   string                      `json:"secretExpiresAt,omitempty"`
+	PrunedSecrets     int                         `json:"prunedSecrets,omitempty"`
 	FreezeRoleMode    string                      `json:"freezeRoleMode"`
 	RolesPerSub       []string                    `json:"rolesPerSub"`
 	Subscriptions     []OnboardBundleSubscription `json:"subscriptions"`
@@ -174,14 +180,15 @@ func SPDisplayName(slug string) string {
 }
 
 // RequiredRoles returns the exact list of RBAC role names bound per subscription.
+// "custom" binds the 4 ARM read roles plus the least-privilege Rax Foundry Freeze Operator role.
+// "none" binds strictly the 4 ARM read roles (zero write permissions).
 func RequiredRoles(freezeRoleMode string) []string {
 	roles := make([]string, 0, len(ReadRoles)+1)
 	roles = append(roles, ReadRoles...)
-	if freezeRoleMode == "builtin" {
-		roles = append(roles, FallbackFreezeRoleName)
-	} else {
-		roles = append(roles, CustomFreezeRoleName)
+	if freezeRoleMode == "none" {
+		return roles
 	}
+	roles = append(roles, CustomFreezeRoleName)
 	return roles
 }
 
@@ -227,8 +234,11 @@ func (o *Onboarder) Run(ctx context.Context, opts OnboardOptions) (*OnboardSumma
 	if freezeMode == "" {
 		freezeMode = "custom"
 	}
-	if freezeMode != "custom" && freezeMode != "builtin" {
-		return nil, fmt.Errorf("--freeze-role must be 'custom' or 'builtin' (got %q)", freezeMode)
+	if freezeMode == "builtin" {
+		return nil, errors.New("--freeze-role 'builtin' (Cognitive Services Contributor) has been removed for security; use 'custom' (minimal freeze toggle) or 'none' (zero-write ARM read-only)")
+	}
+	if freezeMode != "custom" && freezeMode != "none" {
+		return nil, fmt.Errorf("--freeze-role must be 'custom' or 'none' (got %q)", freezeMode)
 	}
 
 	nowFn := opts.NowUTC
@@ -279,13 +289,13 @@ func (o *Onboarder) Run(ctx context.Context, opts OnboardOptions) (*OnboardSumma
 				Roles:          roles,
 			})
 		}
-		plannedOut := ResolveOutputPath(opts.OutputPath, previewSlug, nowFn().UTC(), opts.PlainOutput)
+		plannedOut := ResolveOutputPath(opts.OutputPath, previewSlug, nowFn().UTC())
 		return &OnboardSummary{
 			OK:             true,
 			Applied:        false,
 			Mode:           "dry-run",
-			Sealed:         !opts.PlainOutput,
-			KeyID:          effectiveKeyID(opts.SealKeyID, opts.PlainOutput),
+			Sealed:         true,
+			KeyID:          effectiveKeyID(opts.SealKeyID),
 			TenantID:       strings.TrimSpace(opts.TenantID),
 			Slug:           previewSlug,
 			AppName:        previewAppName,
@@ -342,32 +352,85 @@ func (o *Onboarder) Run(ctx context.Context, opts OnboardOptions) (*OnboardSumma
 		}
 	}
 
-	// Step 1: Interactive Device Code login (zero local az CLI or Python needed; tokens stay in memory only).
-	emit(OnboardEvent{Event: "step", Step: "1/5", Message: "Initiating Microsoft Entra Device Code login"})
-	logf("%s\n", t(
-		"[1/5] Initiating Microsoft Entra Device Code login...",
-		"[1/5] 正在发起 Microsoft Entra 设备码登录...",
-	))
-	dc, err := o.Auth.StartDeviceCode(ctx, opts.TenantID, ScopeARMUser)
-	if err != nil {
-		return nil, wrapFail("1/5", 0, 0, false, err)
+	// Step 1: Interactive Microsoft Entra login (Browser OAuth 2.0 + PKCE or Device Code; tokens stay in memory only).
+	authMode := strings.ToLower(strings.TrimSpace(opts.AuthMode))
+	if authMode == "" {
+		authMode = AuthModeDeviceCode
 	}
-	emit(OnboardEvent{
-		Event:           "device_code",
-		Step:            "1/5",
-		VerificationURI: dc.VerificationURI,
-		UserCode:        dc.UserCode,
-		ExpiresIn:       dc.ExpiresIn,
-		Message:         fmt.Sprintf("Open %s and enter code %s to sign in", dc.VerificationURI, dc.UserCode),
-	})
-	logf(t(
-		"\n  Open:  %s\n  Code:  %s\n\nWaiting for browser sign-in...\n",
-		"\n  打开链接：%s\n  设备代码：%s\n\n正在等待浏览器完成登录...\n",
-	), dc.VerificationURI, dc.UserCode)
+	if authMode != AuthModeBrowser && authMode != AuthModeDeviceCode {
+		return nil, wrapFail("1/5", 0, 0, false, fmt.Errorf("unsupported auth mode %q (expected 'browser' or 'device-code')", authMode))
+	}
 
-	armTok, err := o.Auth.PollDeviceCode(ctx, opts.TenantID, dc)
-	if err != nil {
-		return nil, wrapFail("1/5", 0, 0, false, err)
+	var armTok *TokenResponse
+	var err error
+	if authMode == AuthModeBrowser {
+		emit(OnboardEvent{Event: "step", Step: "1/5", Message: "Initiating Microsoft Entra browser sign-in (OAuth 2.0 + PKCE)"})
+		logf("%s\n", t(
+			"[1/5] Initiating Microsoft Entra browser sign-in (OAuth 2.0 + PKCE)...",
+			"[1/5] 正在发起 Microsoft Entra 浏览器授权登录（OAuth 2.0 + PKCE）...",
+		))
+		armTok, err = o.Auth.AuthenticateBrowser(ctx, BrowserAuthOptions{
+			Tenant:      opts.TenantID,
+			Scope:       ScopeARMUser,
+			NoBrowser:   opts.NoBrowser,
+			OpenBrowser: opts.OpenBrowser,
+			OnReady: func(info BrowserAuthInfo) {
+				emit(OnboardEvent{
+					Event:       "browser_auth",
+					Step:        "1/5",
+					AuthURL:     info.AuthURL,
+					RedirectURI: info.RedirectURI,
+					Message:     "Open authUrl in a browser to complete Microsoft Entra sign-in",
+				})
+				if info.BrowserOpened {
+					logf(t(
+						"\n  Opened browser for Microsoft Entra sign-in.\n  If it did not open automatically, copy this URL into your browser:\n  %s\n\nWaiting for browser callback on %s ...\n",
+						"\n  已自动打开浏览器进行 Microsoft Entra 授权登录。\n  如未自动弹出或需切换账号/无痕窗口，请复制下方链接到浏览器打开：\n  %s\n\n正在等待本地回调（%s）...\n",
+					), info.AuthURL, info.RedirectURI)
+				} else {
+					if info.BrowserOpenErr != nil {
+						logf(t(
+							"\n  Could not auto-launch browser (%v).\n",
+							"\n  未能自动拉起系统浏览器（%v）。\n",
+						), info.BrowserOpenErr)
+					}
+					logf(t(
+						"\n  Open this URL in your browser to sign in:\n  %s\n\nWaiting for browser callback on %s ...\n",
+						"\n  请复制以下链接在浏览器中打开完成授权：\n  %s\n\n正在等待本地回调（%s）...\n",
+					), info.AuthURL, info.RedirectURI)
+				}
+			},
+		})
+		if err != nil {
+			return nil, wrapFail("1/5", 0, 0, false, err)
+		}
+	} else {
+		emit(OnboardEvent{Event: "step", Step: "1/5", Message: "Initiating Microsoft Entra Device Code login"})
+		logf("%s\n", t(
+			"[1/5] Initiating Microsoft Entra Device Code login...",
+			"[1/5] 正在发起 Microsoft Entra 设备码登录...",
+		))
+		dc, dcErr := o.Auth.StartDeviceCode(ctx, opts.TenantID, ScopeARMUser)
+		if dcErr != nil {
+			return nil, wrapFail("1/5", 0, 0, false, dcErr)
+		}
+		emit(OnboardEvent{
+			Event:           "device_code",
+			Step:            "1/5",
+			VerificationURI: dc.VerificationURI,
+			UserCode:        dc.UserCode,
+			ExpiresIn:       dc.ExpiresIn,
+			Message:         fmt.Sprintf("Open %s and enter code %s to sign in", dc.VerificationURI, dc.UserCode),
+		})
+		logf(t(
+			"\n  Open:  %s\n  Code:  %s\n\nWaiting for browser sign-in...\n",
+			"\n  打开链接：%s\n  设备代码：%s\n\n正在等待浏览器完成登录...\n",
+		), dc.VerificationURI, dc.UserCode)
+
+		armTok, err = o.Auth.PollDeviceCode(ctx, opts.TenantID, dc)
+		if err != nil {
+			return nil, wrapFail("1/5", 0, 0, false, err)
+		}
 	}
 
 	claims, err := ParseJWTClaims(armTok.AccessToken)
@@ -512,20 +575,6 @@ func (o *Onboarder) Run(ctx context.Context, opts OnboardOptions) (*OnboardSumma
 	)
 
 	bindOne := func(sub Subscription) (OnboardBundleSubscription, error) {
-		var freezeRoleDefID string
-		var freezeRoleName string
-		if freezeMode == "custom" {
-			freezeRoleDefID = sharedCustomFreezeRoleID
-			freezeRoleName = CustomFreezeRoleName
-		} else {
-			defID, rErr := o.ARM.FindRoleDefinitionID(bindCtx, armTok.AccessToken, sub.SubscriptionID, FallbackFreezeRoleName)
-			if rErr != nil || defID == "" {
-				return OnboardBundleSubscription{}, fmt.Errorf("resolve role %q on %s: %w", FallbackFreezeRoleName, sub.SubscriptionID, rErr)
-			}
-			freezeRoleDefID = defID
-			freezeRoleName = FallbackFreezeRoleName
-		}
-
 		boundRoles := make([]string, 0, len(ReadRoles)+1)
 		for _, roleName := range ReadRoles {
 			roleDefID, rErr := o.ARM.FindRoleDefinitionID(bindCtx, armTok.AccessToken, sub.SubscriptionID, roleName)
@@ -537,10 +586,12 @@ func (o *Onboarder) Run(ctx context.Context, opts OnboardOptions) (*OnboardSumma
 			}
 			boundRoles = append(boundRoles, roleName)
 		}
-		if aErr := o.ARM.EnsureRoleAssignment(bindCtx, armTok.AccessToken, sub.SubscriptionID, sp.ObjectID, freezeRoleDefID); aErr != nil {
-			return OnboardBundleSubscription{}, fmt.Errorf("assign freeze role %q on %s: %w", freezeRoleName, sub.SubscriptionID, aErr)
+		if freezeMode == "custom" {
+			if aErr := o.ARM.EnsureRoleAssignment(bindCtx, armTok.AccessToken, sub.SubscriptionID, sp.ObjectID, sharedCustomFreezeRoleID); aErr != nil {
+				return OnboardBundleSubscription{}, fmt.Errorf("assign freeze role %q on %s: %w", CustomFreezeRoleName, sub.SubscriptionID, aErr)
+			}
+			boundRoles = append(boundRoles, CustomFreezeRoleName)
 		}
-		boundRoles = append(boundRoles, freezeRoleName)
 
 		return OnboardBundleSubscription{
 			ID:             sub.SubscriptionID,
@@ -632,6 +683,10 @@ func (o *Onboarder) Run(ctx context.Context, opts OnboardOptions) (*OnboardSumma
 		verified = true
 	}
 
+	// Best-effort cleanup of expired rax-managed-* secrets (and superseded active ones when --prune-old-secrets is set).
+	// Never revokes the freshly minted credential (cred.KeyID); only prunes active old secrets after verified mint.
+	prunedSecrets := o.Graph.PruneManagedSecrets(ctx, graphTok.AccessToken, app.ObjectID, cred.KeyID, now, opts.PruneOldSecrets && verified)
+
 	bundle := OnboardBundle{
 		Schema:            "rax-azure-tenant-bundle/v1",
 		TenantID:          resolvedTenantID,
@@ -648,39 +703,27 @@ func (o *Onboarder) Run(ctx context.Context, opts OnboardOptions) (*OnboardSumma
 		Subscriptions:     assigned,
 	}
 
-	outPath := ResolveOutputPath(opts.OutputPath, slug, now, opts.PlainOutput)
-	sealedMode := !opts.PlainOutput
-	keyID := effectiveKeyID(opts.SealKeyID, opts.PlainOutput)
+	outPath := ResolveOutputPath(opts.OutputPath, slug, now)
+	keyID := effectiveKeyID(opts.SealKeyID)
 
-	if sealedMode {
-		sealedDoc, err := SealBundle(bundle, verified, now, keyID, opts.SealPublicKeyPEM)
-		if err != nil {
-			return nil, wrapFail("5/5", totalSubs, totalSubs, true, fmt.Errorf("seal onboarding bundle: %w", err))
-		}
-		if err := writeSecureJSON(outPath, sealedDoc); err != nil {
-			return nil, wrapFail("5/5", totalSubs, totalSubs, true, err)
-		}
-		emit(OnboardEvent{Event: "step", Step: "5/5", Completed: totalSubs, Total: totalSubs, OutputPath: outPath, Message: "Wrote RSA-OAEP+AES-256-GCM sealed onboarding bundle"})
-		logf(t(
-			"[5/5] Wrote encrypted bundle (only Rax Console can decrypt) to %s\n",
-			"[5/5] 已写入加密凭据包（仅 Rax 控制台可解密）：%s\n",
-		), outPath)
-	} else {
-		if err := writeSecureJSON(outPath, bundle); err != nil {
-			return nil, wrapFail("5/5", totalSubs, totalSubs, true, err)
-		}
-		emit(OnboardEvent{Event: "step", Step: "5/5", Completed: totalSubs, Total: totalSubs, OutputPath: outPath, Message: "Wrote chmod-600 plaintext onboarding bundle"})
-		logf(t(
-			"[5/5] Wrote chmod-600 plaintext bundle to %s\n",
-			"[5/5] 已写入 0600 权限明文凭据包：%s\n",
-		), outPath)
+	sealedDoc, err := SealBundle(bundle, verified, now, keyID, opts.SealPublicKeyPEM)
+	if err != nil {
+		return nil, wrapFail("5/5", totalSubs, totalSubs, true, fmt.Errorf("seal onboarding bundle: %w", err))
 	}
+	if err := writeSecureJSON(outPath, sealedDoc); err != nil {
+		return nil, wrapFail("5/5", totalSubs, totalSubs, true, err)
+	}
+	emit(OnboardEvent{Event: "step", Step: "5/5", Completed: totalSubs, Total: totalSubs, OutputPath: outPath, Message: "Wrote RSA-OAEP+AES-256-GCM sealed onboarding bundle"})
+	logf(t(
+		"[5/5] Wrote encrypted bundle (only Rax Console can decrypt) to %s\n",
+		"[5/5] 已写入加密凭据包（仅 Rax 控制台可解密）：%s\n",
+	), outPath)
 
 	return &OnboardSummary{
 		OK:                true,
 		Applied:           true,
 		Mode:              "apply",
-		Sealed:            sealedMode,
+		Sealed:            true,
 		KeyID:             keyID,
 		Verified:          verified,
 		TenantID:          resolvedTenantID,
@@ -693,6 +736,7 @@ func (o *Onboarder) Run(ctx context.Context, opts OnboardOptions) (*OnboardSumma
 		SPObjectID:        sp.ObjectID,
 		SecretMasked:      MaskSecret(cred.SecretText),
 		SecretExpiresAt:   expiresAtISO,
+		PrunedSecrets:     prunedSecrets,
 		FreezeRoleMode:    freezeMode,
 		RolesPerSub:       roles,
 		Subscriptions:     assigned,
@@ -746,10 +790,7 @@ func resolveTargetSubscriptions(all []Subscription, tenantID string, explicit []
 	return out, nil
 }
 
-func effectiveKeyID(custom string, plain bool) string {
-	if plain {
-		return ""
-	}
+func effectiveKeyID(custom string) string {
 	if s := strings.TrimSpace(custom); s != "" {
 		return s
 	}

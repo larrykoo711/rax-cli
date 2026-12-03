@@ -18,8 +18,7 @@ import (
 )
 
 const (
-	CustomFreezeRoleName   = "Rax Foundry Freeze Operator"
-	FallbackFreezeRoleName = "Cognitive Services Contributor"
+	CustomFreezeRoleName = "Rax Foundry Freeze Operator"
 
 	armSubscriptionsAPIVersion = "2022-12-01"
 	armAuthAPIVersion          = "2022-04-01"
@@ -36,13 +35,12 @@ var ReadRoles = []string{
 	"Cost Management Reader",
 }
 
-// Well-known Azure built-in role definition GUIDs (global constants across every Azure subscription).
+// Well-known Azure built-in read-only role definition GUIDs (global constants across every Azure subscription).
 var builtinRoleGUIDs = map[string]string{
-	"Reader":                         "acdd72a7-3385-48ef-bd42-f606fba81ae7",
-	"Monitoring Reader":              "43d0d8ad-25c7-4714-9337-8ba259a9fe05",
-	"Monitoring Data Reader":         "b0d8363b-8ddd-447d-831f-62ca05bff136",
-	"Cost Management Reader":         "72fafb9e-0641-4937-9268-a91bfd8191a3",
-	"Cognitive Services Contributor": "25fbc0a9-bd7c-42a3-aa1a-3b75d497ee68",
+	"Reader":                 "acdd72a7-3385-48ef-bd42-f606fba81ae7",
+	"Monitoring Reader":      "43d0d8ad-25c7-4714-9337-8ba259a9fe05",
+	"Monitoring Data Reader": "b0d8363b-8ddd-447d-831f-62ca05bff136",
+	"Cost Management Reader": "72fafb9e-0641-4937-9268-a91bfd8191a3",
 }
 
 // Subscription represents an Azure subscription discovered via ARM.

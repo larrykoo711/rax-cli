@@ -39,12 +39,19 @@ type PasswordCredential struct {
 	KeyID       string `json:"keyId"`
 }
 
+// PasswordCredentialMeta holds non-secret metadata for an existing App Registration password credential.
+type PasswordCredentialMeta struct {
+	KeyID       string `json:"keyId"`
+	DisplayName string `json:"displayName"`
+	EndDateTime string `json:"endDateTime"`
+}
+
 // OrganizationInfo holds basic Entra tenant identity discovered via Microsoft Graph.
 type OrganizationInfo struct {
 	ID            string
 	DisplayName   string
-	InitialDomain string // e.g. hailiang01.onmicrosoft.com
-	DefaultDomain string // e.g. yjintelli.com or hailiang01.onmicrosoft.com
+	InitialDomain string // e.g. contoso.onmicrosoft.com
+	DefaultDomain string // e.g. contoso.example or contoso.onmicrosoft.com
 }
 
 // GetOrganizationInfo fetches the tenant's displayName and verifiedDomains (including *.onmicrosoft.com).
@@ -102,7 +109,7 @@ func DeriveTenantSlug(org *OrganizationInfo, authEmail, tenantID string) (slug s
 			prefix := strings.TrimSuffix(d, ".onmicrosoft.com")
 			return SanitizeSlug(prefix)
 		}
-		// For custom domains like yjintelli.com, use the leftmost label.
+		// For custom domains like contoso.example, use the leftmost label.
 		label := strings.SplitN(d, ".", 2)[0]
 		return SanitizeSlug(label)
 	}
@@ -271,6 +278,63 @@ func (g *GraphClient) AddClientSecret(ctx context.Context, token, appObjectID, d
 		return nil, errors.New("graph returned empty client secret")
 	}
 	return &cred, nil
+}
+
+// ListAppPasswords fetches existing password credential metadata (never secret values) on an App Registration.
+func (g *GraphClient) ListAppPasswords(ctx context.Context, token, appObjectID string) ([]PasswordCredentialMeta, error) {
+	endpoint := fmt.Sprintf("%s/applications/%s?$select=passwordCredentials", g.baseURL(), url.PathEscape(appObjectID))
+	var resp struct {
+		PasswordCredentials []PasswordCredentialMeta `json:"passwordCredentials"`
+	}
+	if err := g.doJSON(ctx, token, http.MethodGet, endpoint, nil, &resp); err != nil {
+		return nil, fmt.Errorf("list app password credentials: %w", err)
+	}
+	return resp.PasswordCredentials, nil
+}
+
+// RemoveClientSecret revokes a password credential by keyId on an App Registration.
+func (g *GraphClient) RemoveClientSecret(ctx context.Context, token, appObjectID, keyID string) error {
+	endpoint := fmt.Sprintf("%s/applications/%s/removePassword", g.baseURL(), url.PathEscape(appObjectID))
+	if err := g.doJSON(ctx, token, http.MethodPost, endpoint, map[string]any{
+		"keyId": keyID,
+	}, nil); err != nil {
+		return fmt.Errorf("remove client secret %s: %w", keyID, err)
+	}
+	return nil
+}
+
+// PruneManagedSecrets removes expired (and optionally superseded active) rax-managed-* secrets
+// while always preserving keepKeyID. Returns the count of removed credentials.
+func (g *GraphClient) PruneManagedSecrets(
+	ctx context.Context,
+	token, appObjectID, keepKeyID string,
+	nowUTC time.Time,
+	pruneActiveSuperseded bool,
+) int {
+	creds, err := g.ListAppPasswords(ctx, token, appObjectID)
+	if err != nil {
+		return 0
+	}
+	removed := 0
+	for _, c := range creds {
+		if c.KeyID == "" || c.KeyID == keepKeyID {
+			continue
+		}
+		if !strings.HasPrefix(c.DisplayName, "rax-managed-") {
+			continue
+		}
+		expired := false
+		if ts, parseErr := time.Parse(time.RFC3339, strings.TrimSpace(c.EndDateTime)); parseErr == nil {
+			expired = ts.Before(nowUTC)
+		}
+		if !expired && !pruneActiveSuperseded {
+			continue
+		}
+		if rErr := g.RemoveClientSecret(ctx, token, appObjectID, c.KeyID); rErr == nil {
+			removed++
+		}
+	}
+	return removed
 }
 
 func trimBody(body []byte) string {

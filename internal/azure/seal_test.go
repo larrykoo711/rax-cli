@@ -35,8 +35,8 @@ func TestSealAndUnsealRoundTripAndAADTamperDetection(t *testing.T) {
 	bundle := OnboardBundle{
 		Schema:          "rax-azure-tenant-bundle/v1",
 		TenantID:        "11111111-2222-3333-4444-555555555555",
-		Slug:            "hailiang01",
-		AppName:         "rax-managed-sp-hailiang01",
+		Slug:            "contoso01",
+		AppName:         "rax-managed-sp-contoso01",
 		ClientID:        "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
 		SPObjectID:      "sp-obj-1",
 		ClientSecret:    "super-secret-value-9999",
@@ -75,11 +75,11 @@ func TestSealAndUnsealRoundTripAndAADTamperDetection(t *testing.T) {
 
 func TestDefaultBundleOutputPathUsesDownloadsRaxCLI(t *testing.T) {
 	now := time.Date(2026, 11, 26, 6, 30, 45, 0, time.UTC)
-	p := DefaultBundleOutputPath("HaiLiang 01!", now, false)
+	p := DefaultBundleOutputPath("Contoso 01!", now)
 	if !strings.Contains(p, filepath.Join("Downloads", "rax-cli")) {
 		t.Fatalf("expected path under Downloads/rax-cli, got %s", p)
 	}
-	if !strings.HasSuffix(p, "rax-hailiang-01-20261126-063045.rax.enc.json") {
+	if !strings.HasSuffix(p, "rax-contoso-01-20261126-063045.rax.enc.json") {
 		t.Fatalf("unexpected filename: %s", p)
 	}
 }

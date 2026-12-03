@@ -106,9 +106,10 @@ func (a App) runAgentInfo() int {
 		"defaultOutputDir": "~/Downloads/rax-cli",
 		"bundleEncryption": "RSA-OAEP-256+A256GCM (sealed with Rax platform public key; zero plaintext clientSecret on disk)",
 		"securityRules": []string{
-			"Default onboarding writes an RSA-OAEP+AES-256-GCM sealed bundle to ~/Downloads/rax-cli/rax-<slug>-<timestamp>.rax.enc.json; plaintext clientSecret never touches disk.",
+			"Onboarding ALWAYS writes an RSA-OAEP-256+AES-256-GCM sealed bundle to ~/Downloads/rax-cli/rax-<slug>-<timestamp>.rax.enc.json; plaintext clientSecret export is disabled and never touches disk.",
 			"Only the Rax Console server can decrypt the sealed bundle. After onboarding succeeds, report the saved file path and subscription list so the user can upload it in Rax Console.",
-			"Device Code OAuth tokens stay strictly in process memory; zero files are written to ~/.azure.",
+			"RBAC is strictly least-privilege: --freeze-role custom (default: 4 ARM read roles + minimal Foundry freeze/unfreeze custom role with explicit deny on delete/listKeys/regenerateKey/dataActions) or --freeze-role none (absolute zero-write ARM read-only). Broad built-in Contributor roles are never assigned.",
+			"OAuth tokens (browser PKCE or device code) stay strictly in process memory; zero files are written to ~/.azure.",
 		},
 		"exitCodes": map[string]int{
 			"ok":                ExitOK,
@@ -121,12 +122,18 @@ func (a App) runAgentInfo() int {
 		"commands": []map[string]any{
 			{
 				"command":         "rax azure onboard",
-				"purpose":         "Native Entra Device Code onboarding: auto-detects tenant domain slug & admin email, discovers enabled subscriptions, provisions single-tenant SP + unified least-privilege RBAC with bounded concurrency & idempotent retries, self-verifies in memory, and writes an encrypted bundle to ~/Downloads/rax-cli/.",
+				"purpose":         "Native Entra onboarding (supports standard browser OAuth 2.0 + PKCE via --auth browser and Device Code via --auth device-code): auto-detects tenant domain slug & admin email, discovers enabled subscriptions, provisions single-tenant SP + unified least-privilege RBAC with bounded concurrency & idempotent retries, self-verifies in memory, and writes an encrypted bundle to ~/Downloads/rax-cli/.",
 				"agentInvocation": "rax azure onboard --secret-days <7|30|90|180|365> --agent --apply",
 				"agentProtocol": map[string]any{
 					"format":             "NDJSON on stdout (one JSON object per line, flushed immediately)",
-					"events":             []string{"step", "device_code", "progress", "retry", "done", "error"},
-					"actionOnDeviceCode": "Relay verificationUri and userCode to the human immediately and wait for the process to finish.",
+					"events":             []string{"step", "browser_auth", "device_code", "progress", "retry", "done", "error"},
+					"actionOnDeviceCode": "Relay verificationUri and userCode to the human immediately and wait for the process to finish. Official Microsoft Entra device login URLs include https://login.microsoft.com/device, https://microsoft.com/devicelogin, https://www.microsoft.com/devicelogin, and https://login.microsoftonline.com/common/oauth2/deviceauth; userCode is typically 8-9 uppercase alphanumeric characters (optional hyphen).",
+					"allowedDeviceLoginUris": []string{
+						"https://login.microsoft.com/device",
+						"https://microsoft.com/devicelogin",
+						"https://www.microsoft.com/devicelogin",
+						"https://login.microsoftonline.com/common/oauth2/deviceauth",
+					},
 					"actionOnError":      "Run `rax logs bundle --json` to generate a redacted diagnostic report in ~/Downloads/rax-cli/ and share its path with the human. Re-running onboard is safely idempotent.",
 				},
 			},
@@ -137,7 +144,7 @@ func (a App) runAgentInfo() int {
 			},
 			{
 				"command":         "rax azure verify",
-				"purpose":         "Validate sealed bundle envelope integrity (or live-verify explicit credentials).",
+				"purpose":         "Validate RSA-OAEP-256+AES-256-GCM sealed bundle envelope integrity and metadata.",
 				"agentInvocation": "rax azure verify --bundle ~/Downloads/rax-cli/<file>.rax.enc.json --json",
 			},
 			{

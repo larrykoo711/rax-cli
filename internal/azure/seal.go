@@ -106,27 +106,23 @@ func DefaultBundleDir() string {
 	return filepath.Join(home, "Downloads", "rax-cli")
 }
 
-// DefaultBundleFilename returns a collision-free filename for an onboarding bundle.
-func DefaultBundleFilename(slug string, now time.Time, plain bool) string {
-	ext := ".rax.enc.json"
-	if plain {
-		ext = ".json"
-	}
+// DefaultBundleFilename returns a collision-free filename for an encrypted onboarding bundle.
+func DefaultBundleFilename(slug string, now time.Time) string {
 	ts := now.UTC().Format("20060102-150405")
-	return fmt.Sprintf("rax-%s-%s%s", SanitizeSlug(slug), ts, ext)
+	return fmt.Sprintf("rax-%s-%s.rax.enc.json", SanitizeSlug(slug), ts)
 }
 
 // DefaultBundleOutputPath returns ~/Downloads/rax-cli/rax-<slug>-<YYYYMMDD-HHMMSS>.rax.enc.json.
-func DefaultBundleOutputPath(slug string, now time.Time, plain bool) string {
-	return filepath.Join(DefaultBundleDir(), DefaultBundleFilename(slug, now, plain))
+func DefaultBundleOutputPath(slug string, now time.Time) string {
+	return filepath.Join(DefaultBundleDir(), DefaultBundleFilename(slug, now))
 }
 
 // ResolveOutputPath resolves an explicit --output flag (expanding ~/ and directory paths)
 // or falls back to ~/Downloads/rax-cli/rax-<slug>-<timestamp>.rax.enc.json.
-func ResolveOutputPath(rawPath, slug string, now time.Time, plain bool) string {
+func ResolveOutputPath(rawPath, slug string, now time.Time) string {
 	trimmed := strings.TrimSpace(rawPath)
 	if trimmed == "" {
-		return DefaultBundleOutputPath(slug, now, plain)
+		return DefaultBundleOutputPath(slug, now)
 	}
 	if strings.HasPrefix(trimmed, "~/") {
 		if home, err := os.UserHomeDir(); err == nil && home != "" {
@@ -135,10 +131,10 @@ func ResolveOutputPath(rawPath, slug string, now time.Time, plain bool) string {
 	}
 	// If the caller passed an existing directory or trailing slash, place the default filename inside it.
 	if strings.HasSuffix(trimmed, string(os.PathSeparator)) {
-		return filepath.Join(trimmed, DefaultBundleFilename(slug, now, plain))
+		return filepath.Join(trimmed, DefaultBundleFilename(slug, now))
 	}
 	if info, err := os.Stat(trimmed); err == nil && info.IsDir() {
-		return filepath.Join(trimmed, DefaultBundleFilename(slug, now, plain))
+		return filepath.Join(trimmed, DefaultBundleFilename(slug, now))
 	}
 	return trimmed
 }

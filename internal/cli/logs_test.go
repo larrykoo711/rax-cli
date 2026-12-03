@@ -11,15 +11,18 @@ import (
 )
 
 func TestRedactSensitiveScrubsSecretsTokensAndEmails(t *testing.T) {
-	in := `Authorization: Bearer secret-tok-12345 eyJhbGciOiJIUzI1NiJ9.eyJ0aWQiOiIxMjM0NTY3OCJ9.sig client_secret="top-secret-999" user_code=ABCD-1234 admin.ops@hailiang01.onmicrosoft.com /subscriptions/a5d24bc1-5ea9-48e4-a0b2-d45f87706948/providers`
+	in := `{"code":"AUTH_FAILED"} callback=http://127.0.0.1:43210/callback?code=0.AUIA_secret_auth_code&state=csrf_state_999&code_challenge=chal_123 Authorization: Bearer secret-tok-12345 eyJhbGciOiJIUzI1NiJ9.eyJ0aWQiOiIxMjM0NTY3OCJ9.sig client_secret="top-secret-999" user_code=ABCD-1234 admin.ops@contoso.onmicrosoft.com /subscriptions/a5d24bc1-5ea9-48e4-a0b2-d45f87706948/providers`
 	out := RedactSensitive(in)
 
-	for _, leaked := range []string{"secret-tok-12345", "eyJhbGciOiJIUzI1NiJ9", "top-secret-999", "ABCD-1234", "admin.ops@", "48e4-a0b2-d45f87706948"} {
+	for _, leaked := range []string{"0.AUIA_secret_auth_code", "csrf_state_999", "chal_123", "secret-tok-12345", "eyJhbGciOiJIUzI1NiJ9", "top-secret-999", "ABCD-1234", "admin.ops@", "48e4-a0b2-d45f87706948"} {
 		if strings.Contains(out, leaked) {
 			t.Fatalf("expected %q to be redacted from %q", leaked, out)
 		}
 	}
-	if !strings.Contains(out, "***@hailiang01.onmicrosoft.com") {
+	if !strings.Contains(out, `"code":"AUTH_FAILED"`) {
+		t.Fatalf("expected structured JSON error code to remain intact, got: %q", out)
+	}
+	if !strings.Contains(out, "***@contoso.onmicrosoft.com") {
 		t.Fatalf("expected email domain preserved with redacted local part, got: %q", out)
 	}
 }

@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"strings"
 )
 
 // VerifyCredentials holds the Service Principal inputs needed for live verification.
@@ -86,40 +85,8 @@ func InspectSealedBundle(path string) (*VerifyResult, bool, error) {
 	}, true, nil
 }
 
-// LoadBundleCredentials parses a legacy plaintext Rax onboarding bundle JSON (camelCase or snake_case).
-func LoadBundleCredentials(path string) (*VerifyCredentials, error) {
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return nil, fmt.Errorf("read bundle file: %w", err)
-	}
-	var obj map[string]any
-	if err := json.Unmarshal(raw, &obj); err != nil {
-		return nil, fmt.Errorf("invalid bundle JSON: %w", err)
-	}
-	if obj["schema"] == SealedBundleSchema {
-		return nil, errors.New("bundle is sealed/encrypted and can only be decrypted by Rax Console")
-	}
-	pick := func(keys ...string) string {
-		for _, k := range keys {
-			if s, ok := obj[k].(string); ok && strings.TrimSpace(s) != "" {
-				return strings.TrimSpace(s)
-			}
-		}
-		return ""
-	}
-	creds := &VerifyCredentials{
-		TenantID:     pick("tenantId", "tenant_id"),
-		ClientID:     pick("clientId", "client_id"),
-		ClientSecret: pick("clientSecret", "client_secret"),
-	}
-	if creds.TenantID == "" || creds.ClientID == "" || creds.ClientSecret == "" {
-		return nil, errors.New("bundle is missing tenantId, clientId, or clientSecret")
-	}
-	return creds, nil
-}
-
 // Verify tests a Service Principal live against Entra ARM token, Monitor Data Plane token,
-// and ARM subscription discovery.
+// and ARM subscription discovery (called strictly in-memory during onboarding).
 func (o *Onboarder) Verify(ctx context.Context, creds VerifyCredentials) (*VerifyResult, error) {
 	res := &VerifyResult{
 		TenantID: creds.TenantID,

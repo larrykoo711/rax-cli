@@ -23,14 +23,14 @@ func (a App) runAzure(ctx context.Context, args []string) int {
 
 Subcommands:
   onboard    Run native Entra Device Code onboarding and save an encrypted bundle to ~/Downloads/rax-cli/
-  verify     Validate a sealed bundle envelope or verify live SP ARM + Monitor connectivity
+  verify     Validate an encrypted Rax onboarding bundle envelope (*.rax.enc.json)
 `,
 			`用法：
   rax azure <子命令> [参数]
 
 子命令：
   onboard    通过 Entra 设备码交互式接入 Azure 账号，并将加密凭据包保存至 ~/Downloads/rax-cli/
-  verify     校验加密凭据包结构，或在线验证 Service Principal 的 ARM 与 Monitor 连通性
+  verify     校验加密凭据包（*.rax.enc.json）结构与完整性
 `,
 		))
 		return ExitOK
@@ -52,23 +52,33 @@ func (a App) runAzureOnboard(ctx context.Context, args []string) int {
 	fs.SetOutput(a.Stderr)
 
 	var (
-		tenantID    string
-		slug        string
-		subsCSV     string
-		freezeRole  string
-		secretDays  int
-		apply       bool
-		outputPath  string
-		plainOutput bool
-		sealKeyPath string
-		asJSON      bool
-		agentMode   bool
-		timeout     time.Duration
+		authModeRaw     string
+		noBrowser       bool
+		tenantID        string
+		slug            string
+		subsCSV         string
+		freezeRole      string
+		secretDays      int
+		pruneOldSecrets bool
+		apply           bool
+		outputPath      string
+		sealKeyPath     string
+		asJSON          bool
+		agentMode       bool
+		timeout         time.Duration
 	)
 
+	fs.StringVar(&authModeRaw, "auth", azure.AuthModeAuto, a.t(
+		"Authentication mode: 'auto' (browser on desktop, device-code on SSH/agent), 'browser' (OAuth 2.0 + PKCE), or 'device-code'",
+		"授权登录方式：'auto'（本机桌面默认浏览器授权，SSH/Agent 模式默认设备码）、'browser'（常规浏览器 OAuth+PKCE）或 'device-code'（设备码）",
+	))
+	fs.BoolVar(&noBrowser, "no-browser", false, a.t(
+		"Print the browser sign-in URL without auto-opening the OS browser (only applies to --auth browser)",
+		"仅打印浏览器登录链接而不自动打开系统浏览器（配合 --auth browser 使用，方便粘贴到指定浏览器/无痕窗口）",
+	))
 	fs.StringVar(&tenantID, "tenant", "", a.t(
-		"Optional Azure Entra Tenant ID (auto-detected after Device Code sign-in if omitted)",
-		"可选的 Azure Entra 租户 ID（留空时在设备码登录后自动识别）",
+		"Optional Azure Entra Tenant ID (auto-detected after sign-in if omitted)",
+		"可选的 Azure Entra 租户 ID（留空时在登录后自动识别）",
 	))
 	fs.StringVar(&slug, "slug", "", a.t(
 		"Optional short tenant slug (auto-derived from tenant *.onmicrosoft.com domain if omitted)",
@@ -79,12 +89,16 @@ func (a App) runAzureOnboard(ctx context.Context, args []string) int {
 		"可选的逗号分隔订阅 ID 列表（留空时自动扫描全部启用订阅）",
 	))
 	fs.StringVar(&freezeRole, "freeze-role", "custom", a.t(
-		"Freeze role mode: 'custom' (least-privilege default) or 'builtin'",
-		"冻结角色模式：'custom'（默认最小权限自定义角色）或 'builtin'",
+		"Permission mode: 'custom' (default: 4 ARM read roles + minimal Foundry freeze toggle) or 'none' (zero-write ARM read-only)",
+		"权限模式：'custom'（默认：4 个 ARM 只读角色 + 最小化 Foundry 冻结/解冻角色）或 'none'（绝对零写 · 纯 ARM 只读）",
 	))
 	fs.IntVar(&secretDays, "secret-days", 365, a.t(
 		"Client secret validity in days (7-730)",
 		"客户端密钥有效期天数（7-730）",
+	))
+	fs.BoolVar(&pruneOldSecrets, "prune-old-secrets", false, a.t(
+		"After minting and verifying a new secret, also revoke older active rax-managed-* secrets (expired ones are always auto-pruned)",
+		"签发并验证新密钥后，同时吊销旧的有效 rax-managed-* 密钥（已过期密钥始终自动清理）",
 	))
 	fs.BoolVar(&apply, "apply", false, a.t(
 		"Execute live Entra & ARM provisioning (omit for dry-run preview)",
@@ -93,10 +107,6 @@ func (a App) runAzureOnboard(ctx context.Context, args []string) int {
 	fs.StringVar(&outputPath, "output", "", a.t(
 		"Optional output file or directory (defaults to ~/Downloads/rax-cli/rax-<slug>-<timestamp>.rax.enc.json)",
 		"可选的输出文件或目录路径（默认保存至 ~/Downloads/rax-cli/rax-<slug>-<timestamp>.rax.enc.json）",
-	))
-	fs.BoolVar(&plainOutput, "plain", false, a.t(
-		"Write legacy unencrypted bundle JSON instead of RSA-OAEP+AES-256-GCM sealed bundle (debug only)",
-		"写入旧版明文凭据包而非 RSA-OAEP+AES-256-GCM 加密包（仅调试使用）",
 	))
 	fs.StringVar(&sealKeyPath, "seal-key", "", a.t(
 		"Optional path to a custom SPKI RSA public key PEM for sealing",
@@ -133,6 +143,22 @@ func (a App) runAzureOnboard(ctx context.Context, args []string) int {
 		if err == nil {
 			_, _ = fmt.Fprintln(a.Stdout, string(raw))
 		}
+	}
+
+	resolvedAuthMode, err := azure.ResolveAuthMode(authModeRaw, agentMode)
+	if err != nil {
+		if agentMode || asJSON {
+			writeNDJSON(agentError{
+				OK:    false,
+				Event: "error",
+				Code:  "INVALID_ARGUMENT",
+				Error: err.Error(),
+				Hint:  "Use --auth auto, --auth browser, or --auth device-code",
+			})
+		} else {
+			fmt.Fprintf(a.Stderr, a.t("Error: %v\n", "错误：%v\n"), err)
+		}
+		return ExitInvalidArg
 	}
 
 	if secretDays < 7 || secretDays > 730 {
@@ -189,6 +215,8 @@ func (a App) runAzureOnboard(ctx context.Context, args []string) int {
 			msg := ev.Message
 			if ev.Event == "device_code" {
 				msg = "Device code issued (code redacted)"
+			} else if ev.Event == "browser_auth" {
+				msg = "Browser OAuth sign-in URL issued (parameters redacted)"
 			}
 			recorder.Record(LogEntry{
 				Level:             level,
@@ -214,14 +242,16 @@ func (a App) runAzureOnboard(ctx context.Context, args []string) int {
 
 	onboarder := azure.NewOnboarder()
 	summary, err := onboarder.Run(ctx, azure.OnboardOptions{
+		AuthMode:         resolvedAuthMode,
+		NoBrowser:        noBrowser,
 		TenantID:         tenantID,
 		Slug:             slug,
 		Subscriptions:    subs,
 		FreezeRoleMode:   freezeRole,
 		SecretDays:       secretDays,
+		PruneOldSecrets:  pruneOldSecrets,
 		Apply:            apply,
 		OutputPath:       outputPath,
-		PlainOutput:      plainOutput,
 		SealPublicKeyPEM: customPubPEM,
 		Log:              logWriter,
 		Lang:             a.Lang,
@@ -283,15 +313,9 @@ func (a App) runAzureOnboard(ctx context.Context, args []string) int {
 
 	if agentMode {
 		nextStep := fmt.Sprintf(
-			"Encrypted bundle saved to %s (only Rax Console can decrypt). Ask the user to import it in Rax Console -> Azure -> Tenants & Subscriptions -> Onboard Tenant (Step 2).",
+			"Encrypted bundle saved to %s (only Rax Console can decrypt). Ask the user to upload this encrypted bundle in Rax Console.",
 			summary.OutputPath,
 		)
-		if !summary.Sealed {
-			nextStep = fmt.Sprintf(
-				"Plaintext bundle saved to %s. Do NOT read or print clientSecret; ask the user to upload it in Rax Console.",
-				summary.OutputPath,
-			)
-		}
 		writeNDJSON(map[string]any{
 			"event":    "done",
 			"summary":  summary,
@@ -309,6 +333,7 @@ func (a App) runAzureOnboard(ctx context.Context, args []string) int {
 
 	if !summary.Applied {
 		fmt.Fprint(a.Stdout, a.t("Dry-run plan (zero Azure writes):\n", "预演计划（Dry-run，不对 Azure 执行任何写入）：\n"))
+		fmt.Fprintf(a.Stdout, a.t("  Auth Mode:     %s\n", "  授权方式：    %s\n"), resolvedAuthMode)
 		fmt.Fprintf(a.Stdout, a.t("  SP Name:       %s\n", "  服务主体名称：%s\n"), summary.AppName)
 		fmt.Fprintf(a.Stdout, a.t("  Secret TTL:    %d days\n", "  密钥有效期：  %d 天\n"), secretDays)
 		fmt.Fprintf(a.Stdout, a.t("  Freeze Role:   %s\n", "  冻结角色模式：%s\n"), summary.FreezeRoleMode)
@@ -317,8 +342,8 @@ func (a App) runAzureOnboard(ctx context.Context, args []string) int {
 		fmt.Fprintf(a.Stdout, a.t("  Output File:   %s\n", "  输出文件：    %s\n"), summary.OutputPath)
 		if len(summary.Subscriptions) == 0 {
 			fmt.Fprint(a.Stdout, a.t(
-				"  Subscriptions: auto-discover all enabled subscriptions after Device Code login\n",
-				"  目标订阅：    设备码登录后自动扫描全部启用订阅\n",
+				"  Subscriptions: auto-discover all enabled subscriptions after Entra sign-in\n",
+				"  目标订阅：    授权登录后自动扫描全部启用订阅\n",
 			))
 		} else {
 			fmt.Fprintf(a.Stdout, a.t("  Subscriptions: %d explicit\n", "  目标订阅：    已指定 %d 个\n"), len(summary.Subscriptions))
@@ -337,56 +362,42 @@ func (a App) runAzureOnboard(ctx context.Context, args []string) int {
 	}
 	fmt.Fprintf(a.Stdout, a.t("  SP Name:        %s\n", "  服务主体名称：  %s\n"), summary.AppName)
 	fmt.Fprintf(a.Stdout, a.t("  Client ID:      %s\n", "  Client ID：     %s\n"), summary.ClientID)
-	if summary.Sealed {
-		fmt.Fprintf(a.Stdout, a.t(
-			"  Client Secret:  %s (RSA-OAEP+AES-256-GCM sealed; only Rax Console can decrypt)\n",
-			"  客户端密钥：    %s（已使用 RSA-OAEP+AES-256-GCM 密封加密，仅 Rax 控制台可解密）\n",
-		), summary.SecretMasked)
-	} else {
-		fmt.Fprintf(a.Stdout, a.t(
-			"  Client Secret:  %s (stored only in bundle file)\n",
-			"  客户端密钥：    %s（仅保存在本地凭据包文件中）\n",
-		), summary.SecretMasked)
-	}
+	fmt.Fprintf(a.Stdout, a.t(
+		"  Client Secret:  %s (RSA-OAEP+AES-256-GCM sealed; only Rax Console can decrypt)\n",
+		"  客户端密钥：    %s（已使用 RSA-OAEP+AES-256-GCM 密封加密，仅 Rax 控制台可解密）\n",
+	), summary.SecretMasked)
 	fmt.Fprintf(a.Stdout, a.t("  Secret Expires: %s\n", "  密钥到期时间：  %s\n"), summary.SecretExpiresAt)
+	if summary.PrunedSecrets > 0 {
+		fmt.Fprintf(a.Stdout, a.t("  Pruned Secrets: %d old rax-managed credential(s) removed\n", "  已清理旧密钥：  已吊销 %d 个历史托管密钥\n"), summary.PrunedSecrets)
+	}
 	fmt.Fprintf(a.Stdout, a.t("  Self-Verified:  %v\n", "  内存自检结果：  %v\n"), summary.Verified)
 	fmt.Fprintf(a.Stdout, a.t("  Subscriptions:  %d bound\n", "  已绑定订阅：    %d 个\n"), len(summary.Subscriptions))
 	for _, s := range summary.Subscriptions {
 		fmt.Fprintf(a.Stdout, "    - %s (%s)\n", s.Name, s.ID)
 	}
 	if summary.OutputPath != "" {
-		if summary.Sealed {
-			fmt.Fprintf(a.Stdout, a.t("\nEncrypted bundle saved to:\n  %s\n", "\n加密凭据包已保存至：\n  %s\n"), summary.OutputPath)
-		} else {
-			fmt.Fprintf(a.Stdout, a.t("\nBundle saved to:\n  %s\n", "\n凭据包已保存至：\n  %s\n"), summary.OutputPath)
-		}
+		fmt.Fprintf(a.Stdout, a.t("\nEncrypted bundle saved to:\n  %s\n", "\n加密凭据包已保存至：\n  %s\n"), summary.OutputPath)
 		fmt.Fprint(a.Stdout, a.t(
-			"\nNext step: upload this file in Rax Console -> Azure -> Tenants & Subscriptions -> Onboard Tenant (Step 2)\n",
-			"\n下一步：前往 Rax 控制台 -> Azure -> 租户与订阅 -> 接入租户（第 2 步）上传该文件\n",
+			"\nNext step: upload this encrypted bundle in Rax Console.\n",
+			"\n下一步：将此加密凭据包上传至 Rax 控制台完成接入。\n",
 		))
 	}
 	return ExitOK
 }
 
-func (a App) runAzureVerify(ctx context.Context, args []string) int {
+func (a App) runAzureVerify(_ context.Context, args []string) int {
 	fs := flag.NewFlagSet("rax azure verify", flag.ContinueOnError)
 	fs.SetOutput(a.Stderr)
 
 	var (
-		bundlePath   string
-		tenantID     string
-		clientID     string
-		clientSecret string
-		asJSON       bool
+		bundlePath string
+		asJSON     bool
 	)
 
 	fs.StringVar(&bundlePath, "bundle", "", a.t(
-		"Path to a sealed (*.rax.enc.json) or legacy plaintext bundle file",
-		"加密凭据包（*.rax.enc.json）或旧版明文凭据包文件路径",
+		"Path to an encrypted onboarding bundle (*.rax.enc.json)",
+		"加密凭据包文件路径（*.rax.enc.json）",
 	))
-	fs.StringVar(&tenantID, "tenant", "", a.t("Azure Tenant ID (alternative to --bundle)", "Azure 租户 ID（不使用 --bundle 时传入）"))
-	fs.StringVar(&clientID, "client-id", "", a.t("Service Principal Client ID", "Service Principal 的 Client ID"))
-	fs.StringVar(&clientSecret, "client-secret", "", a.t("Service Principal Client Secret", "Service Principal 的客户端密钥"))
 	fs.BoolVar(&asJSON, "json", os.Getenv("RAX_AGENT") == "1", a.t("Print JSON output", "以 JSON 格式输出结果"))
 
 	if err := fs.Parse(args); err != nil {
@@ -396,102 +407,61 @@ func (a App) runAzureVerify(ctx context.Context, args []string) int {
 		return ExitInvalidArg
 	}
 
-	if strings.TrimSpace(bundlePath) != "" {
-		if sealedRes, isSealed, err := azure.InspectSealedBundle(bundlePath); isSealed {
-			if err != nil {
-				if asJSON {
-					_ = json.NewEncoder(a.Stdout).Encode(agentError{OK: false, Code: "INVALID_BUNDLE", Error: err.Error()})
-				} else {
-					fmt.Fprintf(a.Stderr, a.t("Error: %v\n", "错误：%v\n"), err)
-				}
-				return ExitInvalidArg
-			}
-			if asJSON {
-				enc := json.NewEncoder(a.Stdout)
-				enc.SetIndent("", "  ")
-				_ = enc.Encode(sealedRes)
-				return ExitOK
-			}
-			fmt.Fprint(a.Stdout, a.t("Sealed Rax bundle envelope verified:\n", "Rax 加密凭据包校验通过：\n"))
-			fmt.Fprintf(a.Stdout, a.t("  Tenant ID:         %s\n", "  租户 ID：       %s\n"), sealedRes.TenantID)
-			fmt.Fprintf(a.Stdout, a.t("  Client ID:         %s\n", "  Client ID：     %s\n"), sealedRes.ClientID)
-			fmt.Fprintf(a.Stdout, a.t("  Encryption Key ID: %s (%s)\n", "  加密密钥 ID：   %s（%s）\n"), sealedRes.KeyID, azure.SealedBundleAlg)
-			fmt.Fprintf(a.Stdout, a.t("  Onboard Verified:  %v\n", "  接入时已自检：  %v\n"), sealedRes.VerifiedAtOnboard)
-			fmt.Fprintf(a.Stdout, a.t("  Subscriptions:     %d\n", "  包含订阅数：    %d\n"), len(sealedRes.Subscriptions))
-			for _, s := range sealedRes.Subscriptions {
-				fmt.Fprintf(a.Stdout, "    - %s (%s)\n", s.DisplayName, s.SubscriptionID)
-			}
-			fmt.Fprintf(a.Stdout, "\n%s\n", a.t(
-				sealedRes.Note,
-				"该凭据包已使用 Rax 平台公钥（RSA-OAEP-256+AES-256-GCM）加密，仅 Rax 控制台服务端可解密客户端密钥。",
-			))
-			return ExitOK
-		}
-	}
-
-	var creds azure.VerifyCredentials
-	if strings.TrimSpace(bundlePath) != "" {
-		loaded, err := azure.LoadBundleCredentials(bundlePath)
-		if err != nil {
-			if asJSON {
-				_ = json.NewEncoder(a.Stdout).Encode(agentError{OK: false, Code: "INVALID_BUNDLE", Error: err.Error()})
-			} else {
-				fmt.Fprintf(a.Stderr, a.t("Error: %v\n", "错误：%v\n"), err)
-			}
-			return ExitInvalidArg
-		}
-		creds = *loaded
-	} else {
-		creds = azure.VerifyCredentials{
-			TenantID:     strings.TrimSpace(tenantID),
-			ClientID:     strings.TrimSpace(clientID),
-			ClientSecret: strings.TrimSpace(clientSecret),
-		}
-	}
-
-	if creds.TenantID == "" || creds.ClientID == "" || creds.ClientSecret == "" {
+	if strings.TrimSpace(bundlePath) == "" {
 		if asJSON {
 			_ = json.NewEncoder(a.Stdout).Encode(agentError{
 				OK:    false,
 				Code:  "INVALID_ARGUMENT",
-				Error: "provide --bundle <path> or --tenant / --client-id / --client-secret",
+				Error: "provide --bundle <path>.rax.enc.json (plaintext secret arguments are disabled for security)",
 			})
 		} else {
 			fmt.Fprint(a.Stderr, a.t(
-				"Error: provide --bundle <path> or --tenant / --client-id / --client-secret\n",
-				"错误：请提供 --bundle <文件路径>，或同时提供 --tenant / --client-id / --client-secret\n",
+				"Error: provide --bundle <path>.rax.enc.json (plaintext secret arguments are disabled for security)\n",
+				"错误：请提供 --bundle <文件路径>.rax.enc.json（出于安全要求，已禁用明文密钥参数与明文凭据包）\n",
 			))
 		}
 		return ExitInvalidArg
 	}
 
-	onboarder := azure.NewOnboarder()
-	res, err := onboarder.Verify(ctx, creds)
+	sealedRes, isSealed, err := azure.InspectSealedBundle(bundlePath)
+	if !isSealed {
+		msg := "plaintext onboarding bundles are no longer supported; re-run `rax azure onboard --apply` to generate an encrypted *.rax.enc.json bundle"
+		if err != nil {
+			msg = err.Error()
+		}
+		if asJSON {
+			_ = json.NewEncoder(a.Stdout).Encode(agentError{OK: false, Code: "INVALID_BUNDLE", Error: msg})
+		} else {
+			fmt.Fprintf(a.Stderr, a.t("Error: %s\n", "错误：%s\n"), msg)
+		}
+		return ExitInvalidArg
+	}
+	if err != nil {
+		if asJSON {
+			_ = json.NewEncoder(a.Stdout).Encode(agentError{OK: false, Code: "INVALID_BUNDLE", Error: err.Error()})
+		} else {
+			fmt.Fprintf(a.Stderr, a.t("Error: %v\n", "错误：%v\n"), err)
+		}
+		return ExitInvalidArg
+	}
 	if asJSON {
 		enc := json.NewEncoder(a.Stdout)
 		enc.SetIndent("", "  ")
-		_ = enc.Encode(res)
-		if err != nil {
-			code, _, _ := classifyAzureError(err, i18n.EN)
-			return code
-		}
+		_ = enc.Encode(sealedRes)
 		return ExitOK
 	}
-
-	if err != nil {
-		fmt.Fprintf(a.Stderr, a.t("Verification failed: %v\n", "连通性验证失败：%v\n"), err)
-		code, _, _ := classifyAzureError(err, a.Lang)
-		return code
+	fmt.Fprint(a.Stdout, a.t("Sealed Rax bundle envelope verified:\n", "Rax 加密凭据包校验通过：\n"))
+	fmt.Fprintf(a.Stdout, a.t("  Tenant ID:         %s\n", "  租户 ID：       %s\n"), sealedRes.TenantID)
+	fmt.Fprintf(a.Stdout, a.t("  Client ID:         %s\n", "  Client ID：     %s\n"), sealedRes.ClientID)
+	fmt.Fprintf(a.Stdout, a.t("  Encryption Key ID: %s (%s)\n", "  加密密钥 ID：   %s（%s）\n"), sealedRes.KeyID, azure.SealedBundleAlg)
+	fmt.Fprintf(a.Stdout, a.t("  Onboard Verified:  %v\n", "  接入时已自检：  %v\n"), sealedRes.VerifiedAtOnboard)
+	fmt.Fprintf(a.Stdout, a.t("  Subscriptions:     %d\n", "  包含订阅数：    %d\n"), len(sealedRes.Subscriptions))
+	for _, s := range sealedRes.Subscriptions {
+		fmt.Fprintf(a.Stdout, "    - %s (%s)\n", s.DisplayName, s.SubscriptionID)
 	}
-
-	fmt.Fprint(a.Stdout, a.t("Service Principal verification passed:\n", "Service Principal 连通性验证通过：\n"))
-	fmt.Fprintf(a.Stdout, a.t("  Tenant ID:          %s\n", "  租户 ID：         %s\n"), res.TenantID)
-	fmt.Fprintf(a.Stdout, a.t("  Client ID:          %s\n", "  Client ID：       %s\n"), res.ClientID)
-	fmt.Fprint(a.Stdout, a.t("  ARM Token:          OK\n", "  ARM 控制面令牌：  正常\n"))
-	fmt.Fprint(a.Stdout, a.t("  Monitor Data Token: OK\n", "  Monitor 监控令牌：正常\n"))
-	fmt.Fprintf(a.Stdout, a.t("  Visible Subs:       %d\n", "  可见订阅数：      %d\n"), len(res.Subscriptions))
-	for _, s := range res.Subscriptions {
-		fmt.Fprintf(a.Stdout, "    - %s (%s) [%s]\n", s.DisplayName, s.SubscriptionID, s.State)
-	}
+	fmt.Fprintf(a.Stdout, "\n%s\n", a.t(
+		sealedRes.Note,
+		"该凭据包已使用 Rax 平台公钥（RSA-OAEP-256+AES-256-GCM）加密，仅 Rax 控制台服务端可解密客户端密钥。",
+	))
 	return ExitOK
 }

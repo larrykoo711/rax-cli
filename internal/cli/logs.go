@@ -75,16 +75,18 @@ type RunRecorder struct {
 var (
 	reBearer      = regexp.MustCompile(`(?i)Bearer\s+[A-Za-z0-9\-._~+/]+=*`)
 	reJWT         = regexp.MustCompile(`eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*`)
-	reSecretKV    = regexp.MustCompile(`(?i)(client_secret|clientSecret|secretText|access_token|refresh_token|id_token|device_code|user_code|password)["']?\s*[:=]\s*["']?[^\s"',&}]+`)
+	reOAuthQuery  = regexp.MustCompile(`(?i)([?&](?:code|state|code_verifier|code_challenge|access_token|refresh_token|id_token|client_secret)=)[^&\s"']+`)
+	reSecretKV    = regexp.MustCompile(`(?i)(client_secret|clientSecret|secretText|access_token|refresh_token|id_token|device_code|user_code|code_verifier|authorization_code|password)["']?\s*[:=]\s*["']?[^\s"',&}]+`)
 	reEmail       = regexp.MustCompile(`([A-Za-z0-9._%+\-]+)@([A-Za-z0-9.\-]+\.[A-Za-z]{2,})`)
 	reSubPathGUID = regexp.MustCompile(`(?i)(/subscriptions/)([0-9a-f]{8})-([0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})`)
 )
 
-// RedactSensitive scrubs bearer tokens, JWTs, OAuth/client secrets, and local-parts of emails
+// RedactSensitive scrubs bearer tokens, JWTs, OAuth redirect/client secrets, and local-parts of emails
 // so diagnostic logs can be safely shared with maintainers without leaking credentials.
 func RedactSensitive(raw string) string {
 	s := reBearer.ReplaceAllString(raw, "Bearer <REDACTED>")
 	s = reJWT.ReplaceAllString(s, "<REDACTED_JWT>")
+	s = reOAuthQuery.ReplaceAllString(s, "${1}<REDACTED>")
 	s = reSecretKV.ReplaceAllString(s, "$1=<REDACTED>")
 	s = reEmail.ReplaceAllString(s, "***@$2")
 	s = reSubPathGUID.ReplaceAllString(s, "${1}${2}-****")

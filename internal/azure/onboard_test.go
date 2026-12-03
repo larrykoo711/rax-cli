@@ -35,7 +35,7 @@ func TestOnboardDryRunMakesZeroNetworkCalls(t *testing.T) {
 	}
 
 	sum, err := ob.Run(context.Background(), OnboardOptions{
-		Slug:       "hailiang01",
+		Slug:       "contoso01",
 		SecretDays: 90,
 		Apply:      false,
 	})
@@ -48,7 +48,7 @@ func TestOnboardDryRunMakesZeroNetworkCalls(t *testing.T) {
 	if sum.Applied {
 		t.Fatalf("expected Applied=false")
 	}
-	if sum.AppName != "rax-managed-sp-hailiang01" {
+	if sum.AppName != "rax-managed-sp-contoso01" {
 		t.Fatalf("unexpected AppName: %s", sum.AppName)
 	}
 	if len(sum.RolesPerSub) != 5 {
@@ -108,9 +108,9 @@ func TestOnboardApplyAutoDiscoversSubscriptionsAndWritesChmod600Bundle(t *testin
 				"value": []map[string]any{
 					{
 						"id":          tenantID,
-						"displayName": "HaiLiang Cloud",
+						"displayName": "Contoso Cloud",
 						"verifiedDomains": []map[string]any{
-							{"name": "hailiang01.onmicrosoft.com", "isInitial": true, "isDefault": true},
+							{"name": "contoso01.onmicrosoft.com", "isInitial": true, "isDefault": true},
 						},
 					},
 				},
@@ -156,6 +156,14 @@ func TestOnboardApplyAutoDiscoversSubscriptionsAndWritesChmod600Bundle(t *testin
 			_ = json.NewDecoder(r.Body).Decode(&body)
 			lastAssignableScopes = body.Properties.AssignableScopes
 			_ = json.NewEncoder(w).Encode(map[string]string{"id": r.URL.Path})
+		case r.Method == http.MethodGet && r.URL.Path == "/applications/app-oid-1":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"passwordCredentials": []map[string]any{
+					{"keyId": "expired-key-1", "displayName": "rax-managed-20250101", "endDateTime": "2026-01-01T00:00:00Z"},
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/applications/app-oid-1/removePassword":
+			w.WriteHeader(http.StatusNoContent)
 		case r.Method == http.MethodPut && strings.Contains(r.URL.Path, "/roleAssignments/"):
 			if atomic.AddInt32(&roleAssignments, 1) == 1 {
 				// Simulate Entra SP replication delay on first assignment
@@ -184,7 +192,7 @@ func TestOnboardApplyAutoDiscoversSubscriptionsAndWritesChmod600Bundle(t *testin
 
 	var events []OnboardEvent
 	sum, err := ob.Run(context.Background(), OnboardOptions{
-		Slug:       "", // Omit --slug: must auto-derive from hailiang01.onmicrosoft.com!
+		Slug:       "", // Omit --slug: must auto-derive from contoso01.onmicrosoft.com!
 		SecretDays: 7,
 		Apply:      true,
 		OutputPath: bundlePath,
@@ -194,10 +202,10 @@ func TestOnboardApplyAutoDiscoversSubscriptionsAndWritesChmod600Bundle(t *testin
 	if err != nil {
 		t.Fatalf("apply failed: %v", err)
 	}
-	if sum.Slug != "hailiang01" || sum.AppName != "rax-managed-sp-hailiang01" {
-		t.Fatalf("expected auto-derived slug hailiang01 from *.onmicrosoft.com, got slug=%q appName=%q", sum.Slug, sum.AppName)
+	if sum.Slug != "contoso01" || sum.AppName != "rax-managed-sp-contoso01" {
+		t.Fatalf("expected auto-derived slug contoso01 from *.onmicrosoft.com, got slug=%q appName=%q", sum.Slug, sum.AppName)
 	}
-	if sum.TenantDomain != "hailiang01.onmicrosoft.com" || sum.AuthorizedByEmail != "admin@example.com" || sum.TenantDisplayName != "HaiLiang Cloud" {
+	if sum.TenantDomain != "contoso01.onmicrosoft.com" || sum.AuthorizedByEmail != "admin@example.com" || sum.TenantDisplayName != "Contoso Cloud" {
 		t.Fatalf("expected tenantDomain/authorizedByEmail/displayName populated, got %+v", sum)
 	}
 	hasDeviceCodeEvent := false
@@ -255,5 +263,83 @@ func TestOnboardApplyAutoDiscoversSubscriptionsAndWritesChmod600Bundle(t *testin
 	sealedRes, isSealed, err := InspectSealedBundle(bundlePath)
 	if err != nil || !isSealed || !sealedRes.OK || !sealedRes.VerifiedAtOnboard {
 		t.Fatalf("InspectSealedBundle failed: res=%+v sealed=%v err=%v", sealedRes, isSealed, err)
+	}
+}
+
+func TestOnboardRejectsBuiltinFreezeRole(t *testing.T) {
+	o := NewOnboarder()
+	_, err := o.Run(context.Background(), OnboardOptions{
+		FreezeRoleMode: "builtin",
+		Apply:          false,
+	})
+	if err == nil || !strings.Contains(err.Error(), "removed") {
+		t.Fatalf("expected builtin freeze role to be rejected, got err=%v", err)
+	}
+}
+
+func TestOnboardNoneFreezeRoleIsZeroWriteDryRun(t *testing.T) {
+	o := NewOnboarder()
+	sum, err := o.Run(context.Background(), OnboardOptions{
+		FreezeRoleMode: "none",
+		Slug:           "readonly-corp",
+		Apply:          false,
+	})
+	if err != nil {
+		t.Fatalf("expected none freeze role dry-run to succeed, got %v", err)
+	}
+	if sum.FreezeRoleMode != "none" || !sum.Sealed {
+		t.Fatalf("unexpected summary: %+v", sum)
+	}
+	if len(sum.RolesPerSub) != len(ReadRoles) {
+		t.Fatalf("expected strictly %d read roles for none mode, got %+v", len(ReadRoles), sum.RolesPerSub)
+	}
+	for _, role := range sum.RolesPerSub {
+		if role == CustomFreezeRoleName {
+			t.Fatalf("freeze role must not be included in none mode: %+v", sum.RolesPerSub)
+		}
+	}
+}
+
+func TestPruneManagedSecretsRemovesExpiredAndOptionalSuperseded(t *testing.T) {
+	now := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	var removed []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/applications/app-obj-1"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"passwordCredentials": []map[string]any{
+					{"keyId": "k-new", "displayName": "rax-managed-20261203", "endDateTime": "2027-12-03T12:00:00Z"},
+					{"keyId": "k-expired", "displayName": "rax-managed-20251201", "endDateTime": "2026-12-01T00:00:00Z"},
+					{"keyId": "k-old-active", "displayName": "rax-managed-20261101", "endDateTime": "2027-11-01T00:00:00Z"},
+					{"keyId": "k-customer-own", "displayName": "customer-custom-secret", "endDateTime": "2025-01-01T00:00:00Z"},
+				},
+			})
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/removePassword"):
+			var body struct {
+				KeyID string `json:"keyId"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			removed = append(removed, body.KeyID)
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	gc := &GraphClient{BaseURL: srv.URL, HTTP: srv.Client()}
+
+	// Default mode: only expired rax-managed-* secrets are removed; active & customer secrets untouched.
+	n1 := gc.PruneManagedSecrets(context.Background(), "tok", "app-obj-1", "k-new", now, false)
+	if n1 != 1 || len(removed) != 1 || removed[0] != "k-expired" {
+		t.Fatalf("expected only k-expired removed in default mode, got count=%d removed=%v", n1, removed)
+	}
+
+	// With pruneActiveSuperseded=true: both expired and active old rax-managed-* secrets removed; k-new and customer secret untouched.
+	removed = nil
+	n2 := gc.PruneManagedSecrets(context.Background(), "tok", "app-obj-1", "k-new", now, true)
+	if n2 != 2 || len(removed) != 2 || removed[0] != "k-expired" || removed[1] != "k-old-active" {
+		t.Fatalf("expected k-expired and k-old-active removed, got count=%d removed=%v", n2, removed)
 	}
 }

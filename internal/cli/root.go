@@ -80,8 +80,8 @@ Usage:
   rax <command> [flags]
 
 Commands:
-  azure onboard    Interactive Entra Device Code onboarding (supports --agent NDJSON stream)
-  azure verify     Verify Service Principal ARM & Monitor connectivity and subscription visibility
+  azure onboard    Interactive Entra onboarding (browser OAuth+PKCE or Device Code; supports --agent NDJSON)
+  azure verify     Validate encrypted Rax onboarding bundle envelope integrity
   logs             Inspect or package redacted local diagnostic logs (rax logs bundle --json)
   doctor           Preflight check of Microsoft Entra, Graph, and ARM connectivity
   lang             Show or switch CLI display language (zh / en / auto)
@@ -101,8 +101,8 @@ Run 'rax <command> --help' for details on any command.
   rax <命令> [参数]
 
 命令列表：
-  azure onboard    通过 Microsoft Entra 设备码交互式接入 Azure 账号（支持 --agent NDJSON 输出）
-  azure verify     校验加密凭据包或验证 Service Principal 的 ARM 与 Monitor 连通性
+  azure onboard    通过 Microsoft Entra 浏览器授权或设备码接入 Azure 账号（支持 --agent NDJSON 输出）
+  azure verify     校验加密凭据包（*.rax.enc.json）结构与完整性
   logs             查看或打包脱敏后的本地诊断日志（rax logs bundle --json）
   doctor           检测 Microsoft Entra、Graph 与 Azure ARM 网络连通性
   lang             查看或切换 CLI 显示语言（zh / en / auto）
