@@ -1,10 +1,10 @@
 # rax-cli
 
-Standalone, zero-dependency CLI (`v0.9.0`) for least-privilege Azure Entra tenant onboarding, encrypted bundle packaging, diagnostics, and verification.
+Standalone, zero-dependency CLI (`v0.9.1`) for least-privilege Azure Entra tenant onboarding, encrypted bundle packaging, diagnostics, and verification.
 
 - **Zero runtime dependencies**: single static Go binary — no Python, no Node.js, no `az` CLI required.
 - **Standard Browser OAuth 2.0 + PKCE (`S256`) & Device Code**: `--auth auto` uses native RFC 8252 browser sign-in on desktop (works with Entra Conditional Access policies that block Device Code Flow, Passkeys, and FIDO2), and falls back to Device Code Flow on SSH/headless/agent runs.
-- **Strictly zero plaintext secret on disk**: onboarding bundles are always sealed in memory using **RSA-OAEP-256 + AES-256-GCM** with AAD binding (`keyId: rax-onboard-v1`) and written `0600` to `~/Downloads/rax-cli/rax-<slug>-<timestamp>.rax.enc.json`. Plaintext export is disabled.
+- **Strictly zero plaintext secret on disk**: onboarding bundles are always sealed in memory using **RSA-OAEP-256 + AES-256-GCM** with AAD binding (`keyId: rax-onboard-v1`) and written `0600` to `~/Downloads/rax-cli/rax-<account>-<local-timestamp>.rax.enc.json` (auto-embedding readable tenant display name, domain slug, and local timestamp). Plaintext export is disabled.
 - **Least-privilege RBAC only**: supports `--freeze-role custom` (default: 4 ARM read-only roles + minimal `Rax Foundry Freeze Operator` custom role with explicit `notActions` blocking `delete`, `listKeys/action`, `regenerateKey/action`, and `dataActions: []`) or `--freeze-role none` (absolute zero-write ARM read-only). Broad built-in Contributor roles are never assigned.
 - **Automated credential hygiene**: auto-prunes expired `rax-managed-*` credentials on onboard/rotate (plus optional `--prune-old-secrets` to revoke superseded active managed secrets after verified minting).
 - **Bilingual CLI (`zh` / `en` / `auto`)**: auto-detects system locale, supports per-run `--lang <zh|en|auto>`, and persists preferences via `rax lang` / `rax config lang`.
@@ -81,8 +81,9 @@ rax doctor --json
 rax azure onboard --secret-days 365 --agent --apply
 ```
 
-### 5. Validate an Encrypted Bundle Envelope
+### 5. List & Validate Encrypted Bundle Envelopes
 
 ```bash
+rax azure ls
 rax azure verify --bundle ~/Downloads/rax-cli/rax-contoso-*.rax.enc.json --json
 ```

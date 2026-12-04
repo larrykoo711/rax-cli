@@ -106,7 +106,8 @@ func (a App) runAgentInfo() int {
 		"defaultOutputDir": "~/Downloads/rax-cli",
 		"bundleEncryption": "RSA-OAEP-256+A256GCM (sealed with Rax platform public key; zero plaintext clientSecret on disk)",
 		"securityRules": []string{
-			"Onboarding ALWAYS writes an RSA-OAEP-256+AES-256-GCM sealed bundle to ~/Downloads/rax-cli/rax-<slug>-<timestamp>.rax.enc.json; plaintext clientSecret export is disabled and never touches disk.",
+			"Onboarding ALWAYS writes an RSA-OAEP-256+AES-256-GCM sealed bundle to ~/Downloads/rax-cli/rax-<account>-<local-timestamp>.rax.enc.json; plaintext clientSecret export is disabled and never touches disk.",
+			"Do NOT pass a generic --output filename (such as azure-*.rax.enc.json); omit --output so rax automatically embeds the tenant display name, domain slug, and local timestamp into the filename.",
 			"Only the Rax Console server can decrypt the sealed bundle. After onboarding succeeds, report the saved file path and subscription list so the user can upload it in Rax Console.",
 			"RBAC is strictly least-privilege: --freeze-role custom (default: 4 ARM read roles + minimal Foundry freeze/unfreeze custom role with explicit deny on delete/listKeys/regenerateKey/dataActions) or --freeze-role none (absolute zero-write ARM read-only). Broad built-in Contributor roles are never assigned.",
 			"OAuth tokens (browser PKCE or device code) stay strictly in process memory; zero files are written to ~/.azure.",
@@ -141,6 +142,11 @@ func (a App) runAgentInfo() int {
 				"command":         "rax logs bundle",
 				"purpose":         "Collect recent redacted run logs and connectivity probes into a single secret-free diagnostic report in ~/Downloads/rax-cli/.",
 				"agentInvocation": "rax logs bundle --json",
+			},
+			{
+				"command":         "rax azure ls",
+				"purpose":         "List encrypted *.rax.enc.json bundles in ~/Downloads/rax-cli/ with readable tenant display name, domain, authorized email, and subscription count.",
+				"agentInvocation": "rax azure ls --json",
 			},
 			{
 				"command":         "rax azure verify",

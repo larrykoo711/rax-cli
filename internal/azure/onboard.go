@@ -703,7 +703,12 @@ func (o *Onboarder) Run(ctx context.Context, opts OnboardOptions) (*OnboardSumma
 		Subscriptions:     assigned,
 	}
 
-	outPath := ResolveOutputPath(opts.OutputPath, slug, now)
+	fileLabel := BuildBundleFileLabel(explicitSlug, autoSlug, tenantDisplayName, authorizedEmail, resolvedTenantID)
+	fileNow := now
+	if opts.NowUTC == nil {
+		fileNow = now.Local()
+	}
+	outPath := ResolveOutputPath(opts.OutputPath, fileLabel, fileNow)
 	keyID := effectiveKeyID(opts.SealKeyID)
 
 	sealedDoc, err := SealBundle(bundle, verified, now, keyID, opts.SealPublicKeyPEM)

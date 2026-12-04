@@ -6,6 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
+	"sort"
+	"strings"
 )
 
 // VerifyCredentials holds the Service Principal inputs needed for live verification.
@@ -20,14 +23,117 @@ type VerifyResult struct {
 	OK                bool           `json:"ok"`
 	Sealed            bool           `json:"sealed,omitempty"`
 	KeyID             string         `json:"keyId,omitempty"`
+	CreatedAt         string         `json:"createdAt,omitempty"`
 	VerifiedAtOnboard bool           `json:"verifiedAtOnboard,omitempty"`
 	TenantID          string         `json:"tenantId"`
+	TenantDisplayName string         `json:"tenantDisplayName,omitempty"`
+	TenantDomain      string         `json:"tenantDomain,omitempty"`
+	AuthorizedByEmail string         `json:"authorizedByEmail,omitempty"`
+	Slug              string         `json:"slug,omitempty"`
 	ClientID          string         `json:"clientId"`
+	SecretExpiresAt   string         `json:"secretExpiresAt,omitempty"`
 	ARMTokenOK        bool           `json:"armTokenOk,omitempty"`
 	MonitorOK         bool           `json:"monitorTokenOk,omitempty"`
 	Subscriptions     []Subscription `json:"subscriptions"`
 	Note              string         `json:"note,omitempty"`
 	Error             string         `json:"error,omitempty"`
+}
+
+// BundleListItem summarizes one sealed onboarding bundle file discovered on disk.
+type BundleListItem struct {
+	FileName          string `json:"fileName"`
+	Path              string `json:"path"`
+	Valid             bool   `json:"valid"`
+	TenantID          string `json:"tenantId,omitempty"`
+	TenantDisplayName string `json:"tenantDisplayName,omitempty"`
+	TenantDomain      string `json:"tenantDomain,omitempty"`
+	AuthorizedByEmail string `json:"authorizedByEmail,omitempty"`
+	Slug              string `json:"slug,omitempty"`
+	SubscriptionCount int    `json:"subscriptionCount"`
+	CreatedAt         string `json:"createdAt,omitempty"`
+	SecretExpiresAt   string `json:"secretExpiresAt,omitempty"`
+	Error             string `json:"error,omitempty"`
+}
+
+// ListSealedBundles inspects all *.rax.enc.json files in dir (defaulting to ~/Downloads/rax-cli),
+// sorted newest-first by file modification time, without exposing any secrets.
+func ListSealedBundles(dir string) ([]BundleListItem, error) {
+	targetDir := strings.TrimSpace(dir)
+	if targetDir == "" {
+		targetDir = DefaultBundleDir()
+	} else if strings.HasPrefix(targetDir, "~/") {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			targetDir = filepath.Join(home, targetDir[2:])
+		}
+	}
+
+	entries, err := os.ReadDir(targetDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return []BundleListItem{}, nil
+		}
+		return nil, fmt.Errorf("read bundle directory %s: %w", targetDir, err)
+	}
+
+	type fileEntry struct {
+		name    string
+		path    string
+		modUnix int64
+	}
+	files := make([]fileEntry, 0, len(entries))
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(strings.ToLower(e.Name()), ".rax.enc.json") {
+			continue
+		}
+		var modUnix int64
+		if info, infoErr := e.Info(); infoErr == nil {
+			modUnix = info.ModTime().UnixNano()
+		}
+		files = append(files, fileEntry{
+			name:    e.Name(),
+			path:    filepath.Join(targetDir, e.Name()),
+			modUnix: modUnix,
+		})
+	}
+
+	sort.Slice(files, func(i, j int) bool {
+		if files[i].modUnix != files[j].modUnix {
+			return files[i].modUnix > files[j].modUnix
+		}
+		return files[i].name > files[j].name
+	})
+
+	items := make([]BundleListItem, 0, len(files))
+	for _, f := range files {
+		res, isSealed, iErr := InspectSealedBundle(f.path)
+		if !isSealed || iErr != nil || res == nil {
+			msg := "invalid sealed bundle"
+			if iErr != nil {
+				msg = iErr.Error()
+			}
+			items = append(items, BundleListItem{
+				FileName: f.name,
+				Path:     f.path,
+				Valid:    false,
+				Error:    msg,
+			})
+			continue
+		}
+		items = append(items, BundleListItem{
+			FileName:          f.name,
+			Path:              f.path,
+			Valid:             true,
+			TenantID:          res.TenantID,
+			TenantDisplayName: res.TenantDisplayName,
+			TenantDomain:      res.TenantDomain,
+			AuthorizedByEmail: res.AuthorizedByEmail,
+			Slug:              res.Slug,
+			SubscriptionCount: len(res.Subscriptions),
+			CreatedAt:         res.CreatedAt,
+			SecretExpiresAt:   res.SecretExpiresAt,
+		})
+	}
+	return items, nil
 }
 
 // InspectSealedBundle checks whether a file is an encrypted rax-azure-sealed-bundle/v1 envelope
@@ -75,9 +181,15 @@ func InspectSealedBundle(path string) (*VerifyResult, bool, error) {
 		OK:                true,
 		Sealed:            true,
 		KeyID:             doc.KeyID,
+		CreatedAt:         doc.CreatedAt,
 		VerifiedAtOnboard: doc.Metadata.Verified,
 		TenantID:          doc.Metadata.TenantID,
+		TenantDisplayName: doc.Metadata.TenantDisplayName,
+		TenantDomain:      doc.Metadata.TenantDomain,
+		AuthorizedByEmail: doc.Metadata.AuthorizedByEmail,
+		Slug:              doc.Metadata.Slug,
 		ClientID:          doc.Metadata.ClientID,
+		SecretExpiresAt:   doc.Metadata.SecretExpiresAt,
 		ARMTokenOK:        doc.Metadata.Verified,
 		MonitorOK:         doc.Metadata.Verified,
 		Subscriptions:     subs,

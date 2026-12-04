@@ -22,14 +22,16 @@ func (a App) runAzure(ctx context.Context, args []string) int {
   rax azure <subcommand> [flags]
 
 Subcommands:
-  onboard    Run native Entra Device Code onboarding and save an encrypted bundle to ~/Downloads/rax-cli/
+  onboard    Run native Entra sign-in onboarding and save an encrypted bundle to ~/Downloads/rax-cli/
+  ls         List encrypted Rax onboarding bundles in ~/Downloads/rax-cli/ with readable tenant info
   verify     Validate an encrypted Rax onboarding bundle envelope (*.rax.enc.json)
 `,
 			`用法：
   rax azure <子命令> [参数]
 
 子命令：
-  onboard    通过 Entra 设备码交互式接入 Azure 账号，并将加密凭据包保存至 ~/Downloads/rax-cli/
+  onboard    通过 Entra 浏览器或设备码接入 Azure 账号，并将加密凭据包保存至 ~/Downloads/rax-cli/
+  ls         列出 ~/Downloads/rax-cli/ 下的加密凭据包及对应账号名/域名/邮箱/订阅数
   verify     校验加密凭据包（*.rax.enc.json）结构与完整性
 `,
 		))
@@ -39,6 +41,8 @@ Subcommands:
 	switch args[0] {
 	case "onboard":
 		return a.runAzureOnboard(ctx, args[1:])
+	case "ls", "list":
+		return a.runAzureList(args[1:])
 	case "verify":
 		return a.runAzureVerify(ctx, args[1:])
 	default:
@@ -105,8 +109,8 @@ func (a App) runAzureOnboard(ctx context.Context, args []string) int {
 		"执行真实的 Entra 与 ARM 授权配置（不传则为 dry-run 预演）",
 	))
 	fs.StringVar(&outputPath, "output", "", a.t(
-		"Optional output file or directory (defaults to ~/Downloads/rax-cli/rax-<slug>-<timestamp>.rax.enc.json)",
-		"可选的输出文件或目录路径（默认保存至 ~/Downloads/rax-cli/rax-<slug>-<timestamp>.rax.enc.json）",
+		"Optional output file or directory (omit to auto-name ~/Downloads/rax-cli/rax-<account>-<local-timestamp>.rax.enc.json)",
+		"可选的输出文件或目录路径（留空自动按账号名与本机时间命名至 ~/Downloads/rax-cli/rax-<账号>-<时间>.rax.enc.json）",
 	))
 	fs.StringVar(&sealKeyPath, "seal-key", "", a.t(
 		"Optional path to a custom SPKI RSA public key PEM for sealing",
@@ -451,8 +455,20 @@ func (a App) runAzureVerify(_ context.Context, args []string) int {
 		return ExitOK
 	}
 	fmt.Fprint(a.Stdout, a.t("Sealed Rax bundle envelope verified:\n", "Rax 加密凭据包校验通过：\n"))
+	if sealedRes.TenantDisplayName != "" {
+		fmt.Fprintf(a.Stdout, a.t("  Tenant Name:       %s\n", "  租户名称：      %s\n"), sealedRes.TenantDisplayName)
+	}
+	if sealedRes.TenantDomain != "" {
+		fmt.Fprintf(a.Stdout, a.t("  Tenant Domain:     %s\n", "  租户域名：      %s\n"), sealedRes.TenantDomain)
+	}
+	if sealedRes.AuthorizedByEmail != "" {
+		fmt.Fprintf(a.Stdout, a.t("  Authorized By:     %s\n", "  授权邮箱：      %s\n"), sealedRes.AuthorizedByEmail)
+	}
 	fmt.Fprintf(a.Stdout, a.t("  Tenant ID:         %s\n", "  租户 ID：       %s\n"), sealedRes.TenantID)
 	fmt.Fprintf(a.Stdout, a.t("  Client ID:         %s\n", "  Client ID：     %s\n"), sealedRes.ClientID)
+	if sealedRes.SecretExpiresAt != "" {
+		fmt.Fprintf(a.Stdout, a.t("  Secret Expires:    %s\n", "  密钥到期：      %s\n"), sealedRes.SecretExpiresAt)
+	}
 	fmt.Fprintf(a.Stdout, a.t("  Encryption Key ID: %s (%s)\n", "  加密密钥 ID：   %s（%s）\n"), sealedRes.KeyID, azure.SealedBundleAlg)
 	fmt.Fprintf(a.Stdout, a.t("  Onboard Verified:  %v\n", "  接入时已自检：  %v\n"), sealedRes.VerifiedAtOnboard)
 	fmt.Fprintf(a.Stdout, a.t("  Subscriptions:     %d\n", "  包含订阅数：    %d\n"), len(sealedRes.Subscriptions))
@@ -463,5 +479,84 @@ func (a App) runAzureVerify(_ context.Context, args []string) int {
 		sealedRes.Note,
 		"该凭据包已使用 Rax 平台公钥（RSA-OAEP-256+AES-256-GCM）加密，仅 Rax 控制台服务端可解密客户端密钥。",
 	))
+	return ExitOK
+}
+
+func (a App) runAzureList(args []string) int {
+	fs := flag.NewFlagSet("rax azure ls", flag.ContinueOnError)
+	fs.SetOutput(a.Stderr)
+
+	var (
+		dirPath string
+		asJSON  bool
+	)
+	fs.StringVar(&dirPath, "dir", "", a.t(
+		"Directory to scan for *.rax.enc.json bundles (default: ~/Downloads/rax-cli)",
+		"扫描 *.rax.enc.json 加密凭据包的目录（默认：~/Downloads/rax-cli）",
+	))
+	fs.BoolVar(&asJSON, "json", os.Getenv("RAX_AGENT") == "1", a.t("Print JSON output", "以 JSON 格式输出结果"))
+
+	if err := fs.Parse(args); err != nil {
+		if err == flag.ErrHelp {
+			return ExitOK
+		}
+		return ExitInvalidArg
+	}
+
+	items, err := azure.ListSealedBundles(dirPath)
+	if err != nil {
+		if asJSON {
+			_ = json.NewEncoder(a.Stdout).Encode(agentError{OK: false, Code: "READ_FAILED", Error: err.Error()})
+		} else {
+			fmt.Fprintf(a.Stderr, a.t("Error: %v\n", "错误：%v\n"), err)
+		}
+		return ExitError
+	}
+
+	if asJSON {
+		enc := json.NewEncoder(a.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(map[string]any{
+			"ok":      true,
+			"count":   len(items),
+			"bundles": items,
+		})
+		return ExitOK
+	}
+
+	if len(items) == 0 {
+		target := strings.TrimSpace(dirPath)
+		if target == "" {
+			target = azure.DefaultBundleDir()
+		}
+		fmt.Fprintf(a.Stdout, a.t("No *.rax.enc.json bundles found in %s\n", "在 %s 中未找到任何 *.rax.enc.json 加密凭据包。\n"), target)
+		return ExitOK
+	}
+
+	fmt.Fprintf(a.Stdout, a.t("Found %d encrypted onboarding bundle(s):\n\n", "共找到 %d 个加密凭据包：\n\n"), len(items))
+	for _, it := range items {
+		if !it.Valid {
+			fmt.Fprintf(a.Stdout, "  [INVALID] %s  (%s)\n", it.FileName, it.Error)
+			continue
+		}
+		label := it.TenantDisplayName
+		if label == "" {
+			label = it.Slug
+		}
+		if it.TenantDomain != "" && !strings.EqualFold(label, it.TenantDomain) {
+			label = fmt.Sprintf("%s (%s)", label, it.TenantDomain)
+		}
+		extra := ""
+		if it.AuthorizedByEmail != "" {
+			extra = " · " + it.AuthorizedByEmail
+		}
+		fmt.Fprintf(a.Stdout, "  %s\n    %s%s · %d %s\n",
+			it.FileName,
+			label,
+			extra,
+			it.SubscriptionCount,
+			a.t("sub(s)", "个订阅"),
+		)
+	}
 	return ExitOK
 }

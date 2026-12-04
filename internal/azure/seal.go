@@ -84,17 +84,142 @@ type SealedSecretPayload struct {
 	SecretExpiresAt string `json:"secretExpiresAt"`
 }
 
-var unsafeSlugRe = regexp.MustCompile(`[^a-zA-Z0-9._-]+`)
+var (
+	unsafeSlugRe    = regexp.MustCompile(`[^a-zA-Z0-9._-]+`)
+	multiDashRe     = regexp.MustCompile(`-{2,}`)
+	corpSuffixRe    = regexp.MustCompile(`(?i)(?:[\s,._-]+(?:co\.?\s*ltd\.?|ltd\.?|limited|inc\.?|incorporated|llc|l\.l\.c\.?|corp\.?|corporation|pte\.?\s*ltd\.?|gmbh|technology|technologies|tech))+$`)
+	genericOrgNames = map[string]bool{
+		"default directory": true,
+		"microsoft":         true,
+		"azure":             true,
+	}
+	genericEmailUsers = map[string]bool{
+		"admin":         true,
+		"administrator": true,
+		"root":          true,
+		"ops":           true,
+		"info":          true,
+		"billing":       true,
+		"finance":       true,
+		"support":       true,
+		"contact":       true,
+		"azure":         true,
+		"cloud":         true,
+		"owner":         true,
+		"user":          true,
+	}
+)
 
 // SanitizeSlug normalizes a tenant slug into a safe filename token.
 func SanitizeSlug(slug string) string {
 	s := strings.TrimSpace(slug)
 	s = unsafeSlugRe.ReplaceAllString(s, "-")
+	s = multiDashRe.ReplaceAllString(s, "-")
 	s = strings.Trim(s, "-._")
 	if s == "" {
 		return "azure"
 	}
 	return strings.ToLower(s)
+}
+
+func cleanOrgDisplayToken(displayName string) string {
+	raw := strings.TrimSpace(displayName)
+	if raw == "" || genericOrgNames[strings.ToLower(raw)] {
+		return ""
+	}
+	// Iteratively strip trailing legal/generic corporate suffixes when a meaningful stem remains.
+	stripped := strings.TrimSpace(corpSuffixRe.ReplaceAllString(raw, ""))
+	if stripped != "" {
+		raw = stripped
+	}
+	s := unsafeSlugRe.ReplaceAllString(raw, "-")
+	s = multiDashRe.ReplaceAllString(s, "-")
+	s = strings.Trim(s, "-._")
+	if s == "" {
+		return ""
+	}
+	s = strings.ToLower(s)
+	if len(s) > 24 {
+		s = strings.TrimRight(s[:24], "-._")
+	}
+	return s
+}
+
+func cleanEmailUserToken(email string) string {
+	trimmed := strings.TrimSpace(email)
+	at := strings.Index(trimmed, "@")
+	if at <= 0 {
+		return ""
+	}
+	local := strings.TrimSpace(trimmed[:at])
+	s := unsafeSlugRe.ReplaceAllString(local, "-")
+	s = multiDashRe.ReplaceAllString(s, "-")
+	s = strings.Trim(s, "-._")
+	if s == "" {
+		return ""
+	}
+	s = strings.ToLower(s)
+	if len(s) > 20 {
+		s = strings.TrimRight(s[:20], "-._")
+	}
+	return s
+}
+
+// BuildBundleFileLabel constructs a human-readable, deduplicated filename label for an
+// encrypted onboarding bundle while keeping SPDisplayName/AAD slug stability untouched.
+// When explicitSlug is provided via --slug, it is always honored verbatim.
+func BuildBundleFileLabel(explicitSlug, autoSlug, tenantDisplayName, authorizedEmail, tenantID string) string {
+	if s := strings.TrimSpace(explicitSlug); s != "" {
+		return SanitizeSlug(s)
+	}
+
+	orgToken := cleanOrgDisplayToken(tenantDisplayName)
+	domSlug := SanitizeSlug(autoSlug)
+	emailUser := cleanEmailUserToken(authorizedEmail)
+	isFallbackUUID := strings.HasPrefix(strings.ToLower(strings.TrimSpace(autoSlug)), "az-")
+
+	parts := make([]string, 0, 2)
+	if isFallbackUUID {
+		shortTid := strings.ToLower(shortID(tenantID))
+		if shortTid == "" {
+			shortTid = strings.TrimPrefix(domSlug, "az-")
+		}
+		if orgToken != "" {
+			parts = append(parts, orgToken)
+		} else if emailUser != "" {
+			parts = append(parts, emailUser)
+		}
+		if shortTid != "" {
+			parts = append(parts, shortTid)
+		}
+		if len(parts) == 0 {
+			return domSlug
+		}
+	} else {
+		switch {
+		case orgToken != "" && orgToken != domSlug && !strings.Contains(domSlug, orgToken) && !strings.Contains(orgToken, domSlug):
+			parts = append(parts, orgToken, domSlug)
+		case orgToken != "" && len(orgToken) > len(domSlug) && strings.Contains(orgToken, domSlug):
+			parts = append(parts, orgToken)
+		default:
+			parts = append(parts, domSlug)
+		}
+
+		if len(parts) == 1 && emailUser != "" && !genericEmailUsers[emailUser] && !strings.Contains(parts[0], emailUser) {
+			parts = append(parts, emailUser)
+		}
+	}
+
+	joined := strings.Join(parts, "-")
+	joined = multiDashRe.ReplaceAllString(joined, "-")
+	joined = strings.Trim(joined, "-._")
+	if len(joined) > 48 {
+		joined = strings.TrimRight(joined[:48], "-._")
+	}
+	if joined == "" {
+		return domSlug
+	}
+	return joined
 }
 
 // DefaultBundleDir returns the unified user Downloads output directory: ~/Downloads/rax-cli.
@@ -107,9 +232,10 @@ func DefaultBundleDir() string {
 }
 
 // DefaultBundleFilename returns a collision-free filename for an encrypted onboarding bundle.
-func DefaultBundleFilename(slug string, now time.Time) string {
-	ts := now.UTC().Format("20060102-150405")
-	return fmt.Sprintf("rax-%s-%s.rax.enc.json", SanitizeSlug(slug), ts)
+// Uses the timezone carried by `now` (local time in interactive CLI runs, UTC when fixed in tests).
+func DefaultBundleFilename(label string, now time.Time) string {
+	ts := now.Format("20060102-150405")
+	return fmt.Sprintf("rax-%s-%s.rax.enc.json", SanitizeSlug(label), ts)
 }
 
 // DefaultBundleOutputPath returns ~/Downloads/rax-cli/rax-<slug>-<YYYYMMDD-HHMMSS>.rax.enc.json.

@@ -81,6 +81,7 @@ Usage:
 
 Commands:
   azure onboard    Interactive Entra onboarding (browser OAuth+PKCE or Device Code; supports --agent NDJSON)
+  azure ls         List local encrypted Rax bundles in ~/Downloads/rax-cli/ with readable tenant info
   azure verify     Validate encrypted Rax onboarding bundle envelope integrity
   logs             Inspect or package redacted local diagnostic logs (rax logs bundle --json)
   doctor           Preflight check of Microsoft Entra, Graph, and ARM connectivity
@@ -102,6 +103,7 @@ Run 'rax <command> --help' for details on any command.
 
 命令列表：
   azure onboard    通过 Microsoft Entra 浏览器授权或设备码接入 Azure 账号（支持 --agent NDJSON 输出）
+  azure ls         列出 ~/Downloads/rax-cli/ 下的加密凭据包及对应账号名/域名/邮箱/订阅数
   azure verify     校验加密凭据包（*.rax.enc.json）结构与完整性
   logs             查看或打包脱敏后的本地诊断日志（rax logs bundle --json）
   doctor           检测 Microsoft Entra、Graph 与 Azure ARM 网络连通性
